@@ -1,0 +1,136 @@
+// core.slice: bounds-validated subrange descriptors and safe read-only slice views.
+import core.array
+import core.option
+
+pub struct SliceRange {
+    start: i32,
+    end: i32,
+}
+
+pub fun slice_range_new(start: i32, end: i32) {
+    return SliceRange { start: start, end: end }
+}
+
+pub fun slice_range_len(r: SliceRange) {
+    let mut out: i32 = 0
+    if r.end > r.start {
+        out = r.end - r.start
+    }
+    return out
+}
+
+pub fun slice_range_is_empty(r: SliceRange) {
+    return r.end <= r.start
+}
+
+pub fun slice_range_valid(r: SliceRange, total_len: i32) {
+    return r.start >= 0 && r.start <= r.end && r.end <= total_len
+}
+
+pub fun slice_range_contains(r: SliceRange, idx: i32) {
+    return idx >= r.start && idx < r.end
+}
+
+pub fun slice_range_subrange_valid(r: SliceRange, start: i32, end: i32) {
+    let len = slice_range_len(r)
+    return start >= 0 && start <= end && end <= len
+}
+
+pub struct SliceRange64 {
+    start: i64,
+    end: i64,
+}
+
+pub fun slice_range64_new(start: i64, end: i64) {
+    return SliceRange64 { start: start, end: end }
+}
+
+pub fun slice_range64_len(r: SliceRange64) {
+    if r.end > r.start {
+        return r.end - r.start
+    }
+    return 0 as i64
+}
+
+pub fun slice_range64_is_empty(r: SliceRange64) {
+    return r.end <= r.start
+}
+
+pub fun slice_range64_valid(r: SliceRange64, total_len: i64) {
+    return r.start >= 0 && r.start <= r.end && r.end <= total_len
+}
+
+// Bounds-checked read-only slice view backed by pointer-stable DynArr<T>.
+pub struct SliceView<T> {
+    data: DynArr<T>,
+    start: i64,
+    end: i64,
+}
+
+pub fun slice_view_new<T>(arr: DynArr<T>, start: i64, end: i64) {
+    let total = dyn_len<T>(&arr)
+    let mut s = start
+    let mut e = end
+    if s < 0 { s = 0 }
+    if e < s { e = s }
+    if e > total { e = total }
+    if s > total { s = total }
+    return SliceView<T> { data: arr, start: s, end: e }
+}
+
+pub fun slice_view_len<T>(v: &SliceView<T>) {
+    if (*v).end > (*v).start {
+        return (*v).end - (*v).start
+    }
+    return 0 as i64
+}
+
+pub fun slice_view_is_empty<T>(v: &SliceView<T>) {
+    return (*v).end <= (*v).start
+}
+
+pub fun slice_view_get<T>(v: &SliceView<T>, offset: i64) {
+    let start = (*v).start
+    let end = (*v).end
+    if offset < (0 as i64) || offset >= (end - start) {
+        return Option::None
+    }
+    return Option::Some(dyn_get<T>(&(*v).data, start + offset))
+}
+
+pub fun slice_view_subslice<T>(v: &SliceView<T>, start_off: i64, end_off: i64) {
+    let base = (*v).start
+    let len = if (*v).end > base { (*v).end - base } else { 0 as i64 }
+    let mut s = start_off
+    let mut e = end_off
+    if s < (0 as i64) { s = 0 as i64 }
+    if e < s { e = s }
+    if e > len { e = len }
+    if s > len { s = len }
+    return SliceView<T> { data: (*v).data, start: base + s, end: base + e }
+}
+
+pub fun slice_view_split_at<T>(v: &SliceView<T>, mid: i64) {
+    let base = (*v).start
+    let len = if (*v).end > base { (*v).end - base } else { 0 as i64 }
+    let mut m = mid
+    if m < (0 as i64) { m = 0 as i64 }
+    if m > len { m = len }
+    return (
+        SliceView<T> { data: (*v).data, start: base, end: base + m },
+        SliceView<T> { data: (*v).data, start: base + m, end: (*v).end },
+    )
+}
+
+pub fun slice_i32_get(arr: &DynArrI32, r: SliceRange, offset: i32) {
+    if offset < 0 {
+        return option_none_i32()
+    }
+    if !slice_range_valid(r, dyn_i32_len(arr) as i32) {
+        return option_none_i32()
+    }
+    if offset >= slice_range_len(r) {
+        return option_none_i32()
+    }
+    return option_some_i32(dyn_i32_get(arr, (r.start + offset) as i64))
+}

@@ -1,0 +1,333 @@
+// core.tcp: bounded, generational-handle TCP client and server streams over native OS sockets.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Blocking semantics:
+// - Sockets are blocking by default unless `tcp_set_nonblocking` or read/write timeouts are set.
+// - `tcp_read` may return partial data (or `0` bytes on clean EOF).
+// - `tcp_read_exact` loops until `exact_len` bytes are received, distinguishing EOF
+//   (`NetworkErrorKind::UnexpectedEof`) from other socket errors.
+// - `tcp_write` may perform a partial write; `tcp_write_all` loops until all bytes are sent.
+// - Socket handles are validated through the bounded runtime registry (`FALCON_MAX_SOCKETS = 128`).
+import core.net
+import core.array
+import core.result
+
+pub const TCP_STATE_CLOSED: i32 = 0
+pub const TCP_STATE_CONNECTED: i32 = 1
+pub const TCP_STATE_BOUND: i32 = 2
+pub const TCP_STATE_LISTENING: i32 = 3
+
+extern "C" {
+    fun rt_net_tcp_connect(family: i32, addr_hdr: &DynArr<u8>, port: i32, timeout_ms: i32, out_handle: &mut i64) -> i32
+    fun rt_net_tcp_bind(family: i32, addr_hdr: &DynArr<u8>, port: i32, out_handle: &mut i64) -> i32
+    fun rt_net_tcp_listen(handle: i64, backlog: i32) -> i32
+    fun rt_net_tcp_accept(listener: i64, out_handle: &mut i64, out_peer_hdr: &mut DynArr<u8>) -> i32
+    fun rt_net_tcp_read(handle: i64, max_bytes: i64, out_hdr: &mut DynArr<u8>) -> i32
+    fun rt_net_tcp_write(handle: i64, src_hdr: &DynArr<u8>, offset: i64, len: i64) -> i32
+    fun rt_net_tcp_shutdown(handle: i64, how: i32) -> i32
+    fun rt_net_sock_set_nonblocking(handle: i64, enabled: i32) -> i32
+}
+
+pub struct TcpStream {
+    handle: i64,
+    state: i32,
+}
+
+pub struct TcpListener {
+    handle: i64,
+    state: i32,
+}
+
+pub struct TcpAccepted {
+    stream: TcpStream,
+    peer: SocketAddress,
+}
+
+fun ok_tcp_bool() {
+    let ok: Result<bool, NetworkError> = Result::Ok(true);
+    return ok
+}
+
+fun err_tcp_bool(e: NetworkError) {
+    let er: Result<bool, NetworkError> = Result::Err(e);
+    return er
+}
+
+// --- TCP Client ---
+
+pub fun tcp_connect(addr: &SocketAddress, timeout_ms: i32) {
+    if !port_is_valid((*addr).port) {
+        let er: Result<TcpStream, NetworkError> = Result::Err(net_err_invalid_port("invalid TCP port"));
+        return er
+    }
+    let fam = ip_family(&(*addr).ip);
+    let bytes = ip_to_bytes(&(*addr).ip);
+    let mut handle: i64 = 0;
+    let rc = rt_net_tcp_connect(fam, &bytes, (*addr).port, timeout_ms, &mut handle);
+    if rc < 0 {
+        let er: Result<TcpStream, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<TcpStream, NetworkError> = Result::Ok(TcpStream { handle: handle, state: TCP_STATE_CONNECTED });
+    return ok
+}
+
+// Reads up to `max_bytes` from `stream`. Returns empty `DynArr<u8>` on clean EOF.
+pub fun tcp_read(stream: &TcpStream, max_bytes: i64) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut out = dyn_empty<u8>();
+    let rc = rt_net_tcp_read((*stream).handle, max_bytes, &mut out);
+    if rc < 0 {
+        let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<DynArr<u8>, NetworkError> = Result::Ok(out);
+    return ok
+}
+
+// Reads exactly `exact_len` bytes, failing with `UnexpectedEof` if the peer closes early.
+pub fun tcp_read_exact(stream: &TcpStream, exact_len: i64) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    if exact_len < (0 as i64) {
+        let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut acc = dyn_empty<u8>();
+    if exact_len == (0 as i64) {
+        let ok: Result<DynArr<u8>, NetworkError> = Result::Ok(acc);
+        return ok
+    }
+    acc = dyn_grow<u8>(acc, exact_len)
+    let mut rem = exact_len;
+    while rem > (0 as i64) {
+        let mut chunk = dyn_empty<u8>();
+        let rc = rt_net_tcp_read((*stream).handle, rem, &mut chunk);
+        if rc < 0 {
+            let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(rc));
+            return er
+        }
+        if rc == 0 {
+            let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-16));
+            return er
+        }
+        let got = rc as i64;
+        let cur_len = dyn_len<u8>(&acc);
+        let crc = dyn_copy_range<u8>(&mut acc, cur_len, &chunk, 0 as i64, got);
+        if crc != 0 {
+            let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-13));
+            return er
+        }
+        rem = rem - got
+    }
+    let ok: Result<DynArr<u8>, NetworkError> = Result::Ok(acc);
+    return ok
+}
+
+// Writes up to `len` bytes from `data` starting at `offset`. May perform a partial write.
+pub fun tcp_write(stream: &TcpStream, data: &DynArr<u8>, offset: i64, len: i64) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let rc = rt_net_tcp_write((*stream).handle, data, offset, len);
+    if rc < 0 {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, NetworkError> = Result::Ok(rc as i64);
+    return ok
+}
+
+// Writes all bytes from `data`, looping across partial writes. Fails on permanent errors.
+pub fun tcp_write_all(stream: &TcpStream, data: &DynArr<u8>) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let total = dyn_len<u8>(data);
+    let mut off: i64 = 0;
+    while off < total {
+        let rc = rt_net_tcp_write((*stream).handle, data, off, total - off);
+        if rc < 0 {
+            return err_tcp_bool(net_err_from_rt(rc))
+        }
+        if rc == 0 {
+            return err_tcp_bool(net_err_from_rt(-6))
+        }
+        off = off + (rc as i64)
+    }
+    return ok_tcp_bool()
+}
+
+// Native TCP writes are unbuffered at the Falcon layer; flush validates stream state.
+pub fun tcp_flush(stream: &TcpStream) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    return ok_tcp_bool()
+}
+
+// `how`: 0 = read, 1 = write, 2 = both.
+pub fun tcp_shutdown(stream: &TcpStream, how: i32) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let rc = rt_net_tcp_shutdown((*stream).handle, how);
+    if rc < 0 {
+        return err_tcp_bool(net_err_from_rt(rc))
+    }
+    return ok_tcp_bool()
+}
+
+pub fun tcp_close(stream: &mut TcpStream) {
+    let h = (*stream).handle;
+    (*stream).handle = 0 as i64
+    (*stream).state = TCP_STATE_CLOSED
+    let rc = rt_net_sock_close(h);
+    if rc < 0 {
+        return err_tcp_bool(net_err_from_rt(rc))
+    }
+    return ok_tcp_bool()
+}
+
+pub fun tcp_set_read_timeout(stream: &TcpStream, timeout_ms: i32) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let rc = rt_net_sock_set_timeout((*stream).handle, 0, timeout_ms);
+    if rc < 0 { return err_tcp_bool(net_err_from_rt(rc)) }
+    return ok_tcp_bool()
+}
+
+pub fun tcp_set_write_timeout(stream: &TcpStream, timeout_ms: i32) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let rc = rt_net_sock_set_timeout((*stream).handle, 1, timeout_ms);
+    if rc < 0 { return err_tcp_bool(net_err_from_rt(rc)) }
+    return ok_tcp_bool()
+}
+
+pub fun tcp_peer_address(stream: &TcpStream) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut rec = dyn_empty<u8>();
+    let rc = rt_net_sock_addr((*stream).handle, 1, &mut rec);
+    if rc < 0 {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return socket_addr_decode_rec(&rec)
+}
+
+pub fun tcp_local_address(stream: &TcpStream) {
+    if (*stream).state != TCP_STATE_CONNECTED {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut rec = dyn_empty<u8>();
+    let rc = rt_net_sock_addr((*stream).handle, 0, &mut rec);
+    if rc < 0 {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return socket_addr_decode_rec(&rec)
+}
+
+// --- TCP Server ---
+
+pub fun tcp_bind(addr: &SocketAddress) {
+    if !port_is_valid((*addr).port) {
+        let er: Result<TcpListener, NetworkError> = Result::Err(net_err_invalid_port("invalid TCP bind port"));
+        return er
+    }
+    let fam = ip_family(&(*addr).ip);
+    let bytes = ip_to_bytes(&(*addr).ip);
+    let mut handle: i64 = 0;
+    let rc = rt_net_tcp_bind(fam, &bytes, (*addr).port, &mut handle);
+    if rc < 0 {
+        let er: Result<TcpListener, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<TcpListener, NetworkError> = Result::Ok(TcpListener { handle: handle, state: TCP_STATE_BOUND });
+    return ok
+}
+
+pub fun tcp_listen(listener: &mut TcpListener, backlog: i32) {
+    if (*listener).state != TCP_STATE_BOUND {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let rc = rt_net_tcp_listen((*listener).handle, backlog);
+    if rc < 0 {
+        return err_tcp_bool(net_err_from_rt(rc))
+    }
+    (*listener).state = TCP_STATE_LISTENING
+    return ok_tcp_bool()
+}
+
+pub fun tcp_accept(listener: &TcpListener) {
+    if (*listener).state != TCP_STATE_LISTENING {
+        let er: Result<TcpAccepted, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut ch: i64 = 0;
+    let mut rec = dyn_empty<u8>();
+    let rc = rt_net_tcp_accept((*listener).handle, &mut ch, &mut rec);
+    if rc < 0 {
+        let er: Result<TcpAccepted, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return match socket_addr_decode_rec(&rec) {
+        Result::Ok(peer) => {
+            let ok: Result<TcpAccepted, NetworkError> = Result::Ok(TcpAccepted {
+                stream: TcpStream { handle: ch, state: TCP_STATE_CONNECTED },
+                peer: peer,
+            });
+            ok
+        },
+        Result::Err(e) => {
+            let _c = rt_net_sock_close(ch);
+            let er: Result<TcpAccepted, NetworkError> = Result::Err(e);
+            er
+        },
+    }
+}
+
+pub fun tcp_listener_local_address(listener: &TcpListener) {
+    if (*listener).state == TCP_STATE_CLOSED {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut rec = dyn_empty<u8>();
+    let rc = rt_net_sock_addr((*listener).handle, 0, &mut rec);
+    if rc < 0 {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return socket_addr_decode_rec(&rec)
+}
+
+pub fun tcp_set_nonblocking(listener: &TcpListener, enabled: bool) {
+    if (*listener).state == TCP_STATE_CLOSED {
+        return err_tcp_bool(net_err_from_rt(-13))
+    }
+    let rc = rt_net_sock_set_nonblocking((*listener).handle, if enabled { 1 } else { 0 });
+    if rc < 0 { return err_tcp_bool(net_err_from_rt(rc)) }
+    return ok_tcp_bool()
+}
+
+pub fun tcp_close_listener(listener: &mut TcpListener) {
+    let h = (*listener).handle;
+    (*listener).handle = 0 as i64
+    (*listener).state = TCP_STATE_CLOSED
+    let rc = rt_net_sock_close(h);
+    if rc < 0 { return err_tcp_bool(net_err_from_rt(rc)) }
+    return ok_tcp_bool()
+}

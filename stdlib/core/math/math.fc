@@ -1,0 +1,141 @@
+// core.math: native integer and f64 math utilities and constants.
+
+extern "C" {
+    fun math_floor(x: f64) -> f64
+    fun math_ceil(x: f64) -> f64
+    fun math_round(x: f64) -> f64
+    fun math_sqrt(x: f64) -> f64
+    fun math_pow(x: f64, y: f64) -> f64
+    fun math_sin(x: f64) -> f64
+    fun math_cos(x: f64) -> f64
+    fun math_tan(x: f64) -> f64
+    fun math_log(x: f64) -> f64
+    fun math_exp(x: f64) -> f64
+    fun math_asin(x: f64) -> f64
+    fun math_acos(x: f64) -> f64
+    fun math_atan(x: f64) -> f64
+    fun math_atan2(y: f64, x: f64) -> f64
+    fun math_sinh(x: f64) -> f64
+    fun math_cosh(x: f64) -> f64
+    fun math_tanh(x: f64) -> f64
+    fun math_log2(x: f64) -> f64
+    fun math_log10(x: f64) -> f64
+    fun math_exp2(x: f64) -> f64
+    fun math_cbrt(x: f64) -> f64
+    fun math_hypot(x: f64, y: f64) -> f64
+    fun math_trunc(x: f64) -> f64
+    fun math_is_nan(x: f64) -> bool
+    fun math_is_inf(x: f64) -> bool
+}
+
+pub fun math_pi() {
+    return 3.141592653589793
+}
+
+pub fun math_e() {
+    return 2.718281828459045
+}
+
+pub fun math_tau() {
+    return 6.283185307179586
+}
+
+pub fun math_nan() {
+    return 0.0 / 0.0
+}
+
+pub fun math_inf() {
+    return 1.0 / 0.0
+}
+
+pub fun math_neg_inf() {
+    return -1.0 / 0.0
+}
+
+pub fun math_signum_f64(x: f64) {
+    if math_is_nan(x) {
+        return x
+    }
+    if x > 0.0 {
+        return 1.0
+    }
+    if x < 0.0 {
+        return -1.0
+    }
+    return 0.0
+}
+
+pub fun math_abs_f64(x: f64) {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    return x
+}
+
+pub fun math_min_f64(a: f64, b: f64) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun math_max_f64(a: f64, b: f64) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun math_clamp_f64(x: f64, lo: f64, hi: f64) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun math_abs_i64(x: i64) {
+    if x < 0 {
+        return 0 - x
+    }
+    return x
+}
+
+pub fun math_clamp_i64(x: i64, lo: i64, hi: i64) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun math_gcd_i64(a: i64, b: i64) {
+    let mut x = math_abs_i64(a)
+    let mut y = math_abs_i64(b)
+    while y != 0 {
+        let t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+pub fun math_pow_i64(base: i64, exp: i32) {
+    let mut acc: i64 = 1
+    let mut b: i64 = base
+    let mut e: i32 = exp
+    while e > 0 {
+        if (e % 2) == 1 {
+            acc = acc * b
+        }
+        e = e / 2
+        if e > 0 {
+            b = b * b
+        }
+    }
+    return acc
+}

@@ -1,0 +1,227 @@
+// core.test: bounded, deterministic, sequential test framework.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Design notes:
+// - Explicit registration (`test_register("name", fn)`); `@test` attribute syntax is deferred
+//   because `falcon-parser` does not yet implement general attribute syntax (avoiding fragile hacks).
+// - Fixed-capacity static runtime registry: max 4,096 tests, max 127-byte names, max 4,096-byte
+//   failure messages (256 failure slots; overflow flagged explicitly, never silently truncated).
+// - Sequential deterministic execution in registration order; one failing test NEVER stops later
+//   tests from running. Parallel test execution is intentionally deferred until stack isolation
+//   per arbitrary test fixture is verified.
+import core.assert
+import core.array
+import core.string
+import core.strconv
+import core.option
+import core.result
+import core.error
+import core.io
+
+pub const TEST_MAX_REGISTERED: i64 = 4096
+pub const TEST_MAX_NAME_BYTES: i64 = 127
+pub const TEST_MAX_FAIL_BYTES: i64 = 4096
+
+extern "C" {
+    fun rt_test_register(name: &str, f: fun()) -> i32
+    fun rt_test_mark_skip(reason: &str) -> i32
+    fun rt_test_in_test() -> i32
+    fun rt_test_run(mode: i32, filter: &str, has_setup: i32, setup_fn: fun(), has_teardown: i32, teardown_fn: fun()) -> i32
+    fun rt_test_get_stat(which: i32) -> i64
+    fun rt_test_get_entry(index: i64, out_name: &mut str, out_status: &mut i32, out_dur_ns: &mut i64, out_cat: &mut str, out_msg: &mut str) -> i32
+    fun rt_test_reset() -> i32
+}
+
+pub enum TestStatus {
+    Pending,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+pub struct TestFailure {
+    category: str,
+    message: str,
+}
+
+pub struct TestResult {
+    name: str,
+    status: TestStatus,
+    duration_ns: i64,
+    failure: Option<TestFailure>,
+}
+
+pub struct TestSummary {
+    total: i64,
+    passed: i64,
+    failed: i64,
+    skipped: i64,
+    fail_pool_overflow: bool,
+}
+
+pub enum TestErrorKind {
+    InvalidName,
+    DuplicateTest,
+    RegistryFull,
+    NotFound,
+    MessageTooLong,
+}
+
+pub struct TestError {
+    kind: TestErrorKind,
+    code: i32,
+    message: str,
+}
+
+fun test_noop_hook() {}
+
+fun map_test_err(rc: i32) {
+    if rc == -2 { return TestError { kind: TestErrorKind::DuplicateTest, code: err_invalid(), message: "duplicate test name" } }
+    if rc == -3 { return TestError { kind: TestErrorKind::RegistryFull, code: err_full(), message: "test registry full (max 4096)" } }
+    if rc == -4 { return TestError { kind: TestErrorKind::MessageTooLong, code: err_full(), message: "test failure message exceeds 4096 bytes" } }
+    if rc == -6 { return TestError { kind: TestErrorKind::NotFound, code: err_not_found(), message: "named test not found" } }
+    return TestError { kind: TestErrorKind::InvalidName, code: err_invalid(), message: "invalid test name or callback" }
+}
+
+pub fun test_register(name: &str, f: fun()) {
+    let rc = rt_test_register(name, f);
+    if rc < 0 {
+        let er: Result<i32, TestError> = Result::Err(map_test_err(rc));
+        return er
+    }
+    let ok: Result<i32, TestError> = Result::Ok(rc);
+    return ok
+}
+
+pub fun test_skip(reason: &str) {
+    let _r = rt_test_mark_skip(reason);
+}
+
+pub fun test_fail(category: &str, message: &str) {
+    assert_fail_with(category, message)
+}
+
+pub fun test_in_progress() {
+    return rt_test_in_test() == 1
+}
+
+pub fun test_run_all() {
+    return rt_test_run(0, &"", 0, test_noop_hook, 0, test_noop_hook)
+}
+
+pub fun test_run_all_with_hooks(setup: fun(), teardown: fun()) {
+    return rt_test_run(0, &"", 1, setup, 1, teardown)
+}
+
+pub fun test_filter(substring: &str) {
+    return rt_test_run(1, substring, 0, test_noop_hook, 0, test_noop_hook)
+}
+
+pub fun test_run_named(name: &str) {
+    let rc = rt_test_run(2, name, 0, test_noop_hook, 0, test_noop_hook);
+    if rc < 0 {
+        let er: Result<i32, TestError> = Result::Err(map_test_err(rc));
+        return er
+    }
+    let ok: Result<i32, TestError> = Result::Ok(rc);
+    return ok
+}
+
+pub fun test_count() { return rt_test_get_stat(0) }
+pub fun test_passed() { return rt_test_get_stat(1) }
+pub fun test_failed() { return rt_test_get_stat(2) }
+pub fun test_skipped() { return rt_test_get_stat(3) }
+
+pub fun test_summary() {
+    return TestSummary {
+        total: rt_test_get_stat(0),
+        passed: rt_test_get_stat(1),
+        failed: rt_test_get_stat(2),
+        skipped: rt_test_get_stat(3),
+        fail_pool_overflow: rt_test_get_stat(4) != (0 as i64),
+    }
+}
+
+pub fun test_get_result(index: i64) {
+    let mut name: str = "";
+    let mut status_code: i32 = 0;
+    let mut dur_ns: i64 = 0;
+    let mut cat: str = "";
+    let mut msg: str = "";
+    let rc = rt_test_get_entry(index, &mut name, &mut status_code, &mut dur_ns, &mut cat, &mut msg);
+    if rc != 0 {
+        let er: Result<TestResult, TestError> = Result::Err(TestError { kind: TestErrorKind::NotFound, code: err_bounds(), message: "test index out of bounds" });
+        return er
+    }
+    let status = if status_code == 1 { TestStatus::Passed }
+        else if status_code == 2 { TestStatus::Failed }
+        else if status_code == 3 { TestStatus::Skipped }
+        else { TestStatus::Pending };
+    let fail_opt: Option<TestFailure> = if status_code == 2 || (status_code == 3 && str_len(&msg) > (0 as i64)) {
+        Option::Some(TestFailure { category: cat, message: msg })
+    } else {
+        Option::None
+    };
+    let ok: Result<TestResult, TestError> = Result::Ok(TestResult {
+        name: name,
+        status: status,
+        duration_ns: dur_ns,
+        failure: fail_opt,
+    });
+    return ok
+}
+
+pub fun test_reset() {
+    let _r = rt_test_reset();
+}
+
+pub fun test_report() {
+    let sum = test_summary();
+    let mut i: i64 = 0;
+    while i < sum.total {
+        match test_get_result(i) {
+            Result::Ok(tr) => {
+                let st_s = match tr.status {
+                    TestStatus::Pending => "PEND",
+                    TestStatus::Passed => "PASS",
+                    TestStatus::Failed => "FAIL",
+                    TestStatus::Skipped => "SKIP",
+                };
+                if str_eq(&st_s, &"PEND") {
+                    i = i + (1 as i64)
+                    continue
+                }
+                let dur_us = tr.duration_ns / (1000 as i64);
+                let mut line = str_concat(&"[", &st_s);
+                line = str_concat(&line, &"] ")
+                line = str_concat(&line, &tr.name)
+                line = str_concat(&line, &" (")
+                line = str_concat(&line, &i64_to_string(dur_us))
+                line = str_concat(&line, &" us)")
+                println(line)
+                match tr.failure {
+                    Option::Some(fl) => {
+                        let mut fline = str_concat(&"  category=", &fl.category);
+                        fline = str_concat(&fline, &" message=")
+                        fline = str_concat(&fline, &fl.message)
+                        println(fline)
+                    },
+                    Option::None => {},
+                }
+            },
+            Result::Err(_) => {},
+        }
+        i = i + (1 as i64)
+    }
+    let mut foot = str_concat(&"test summary: total=", &i64_to_string(sum.total));
+    foot = str_concat(&foot, &" passed=")
+    foot = str_concat(&foot, &i64_to_string(sum.passed))
+    foot = str_concat(&foot, &" failed=")
+    foot = str_concat(&foot, &i64_to_string(sum.failed))
+    foot = str_concat(&foot, &" skipped=")
+    foot = str_concat(&foot, &i64_to_string(sum.skipped))
+    if sum.fail_pool_overflow {
+        foot = str_concat(&foot, &" (failure message pool overflowed >256)")
+    }
+    println(foot)
+}

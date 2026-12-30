@@ -1,0 +1,20 @@
+package:
+  name: "tri_bench_falcon"
+  version: "0.1.0"
+  edition: "2026"
+
+entry: "src/main.fc"
+
+build:
+  opt_level: "O3"
+  release: true
+  target_cpu: "x86-64-v3"
+
+target: "native"
+
+compiler:
+  strict_ownership: false
+  bounds_checks: true
+  stdlib: true
+
+dependencies: {}

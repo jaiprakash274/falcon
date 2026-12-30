@@ -1,0 +1,410 @@
+// core.args: cross-platform command-line argument access and structured option parsing.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Parsing conventions:
+// - `argv[0]` is skipped by flag/option/positional helpers.
+// - `--` ends option parsing; all subsequent tokens are returned strictly as positionals.
+// - Negative numeric tokens (e.g., `-42`, `-3.14`, `-.5`) are treated as values, not short flags.
+// - `--key=value` and `--key value` (and `-k value`) are supported; repeated options are preserved.
+// - Option names accept bare (`"verbose"`, `"v"`) or prefixed (`"--verbose"`, `"-v"`) forms.
+// - Malformed `--=value` returns `ArgsErrorKind::InvalidArgument`; missing option values return
+//   `ArgsErrorKind::MissingValue`.
+// - Because no option schema is supplied, `args_positionals()` returns all non-option tokens,
+//   negative numbers, bare `"-"`, and every token following `"--"`.
+import core.string
+import core.array
+import core.option
+import core.result
+import core.error
+import core.path
+
+extern "C" {
+    fun rt_args_count() -> i64
+    fun rt_args_get(index: i64, out: &mut str) -> i32
+    fun rt_args_exe_path(out: &mut str) -> i32
+}
+
+pub enum ArgsErrorKind {
+    InvalidIndex,
+    MissingValue,
+    InvalidArgument,
+    CapacityExceeded,
+    Unsupported,
+}
+
+pub struct ArgsError {
+    kind: ArgsErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun args_err_invalid_index() {
+    return ArgsError { kind: ArgsErrorKind::InvalidIndex, code: err_bounds(), message: "argument index out of bounds" }
+}
+
+pub fun args_err_missing_value() {
+    return ArgsError { kind: ArgsErrorKind::MissingValue, code: err_invalid(), message: "missing option value" }
+}
+
+pub fun args_err_invalid_arg() {
+    return ArgsError { kind: ArgsErrorKind::InvalidArgument, code: err_invalid(), message: "invalid argument syntax" }
+}
+
+pub fun args_err_capacity() {
+    return ArgsError { kind: ArgsErrorKind::CapacityExceeded, code: err_full(), message: "argument buffer capacity exceeded" }
+}
+
+pub fun args_err_unsupported() {
+    return ArgsError { kind: ArgsErrorKind::Unsupported, code: err_io(), message: "argument API unsupported on platform" }
+}
+
+// --- Raw Argument Access ---
+
+pub fun args_count() {
+    return rt_args_count()
+}
+
+pub fun args_get(index: i64) {
+    let mut val: str = ""
+    let rc: i32 = rt_args_get(index, &mut val)
+    if rc == 0 {
+        return Result::Ok(val)
+    }
+    if rc == -2 {
+        return Result::Err(args_err_capacity())
+    }
+    if rc == -3 {
+        return Result::Err(args_err_unsupported())
+    }
+    return Result::Err(args_err_invalid_index())
+}
+
+pub fun args_first() {
+    if args_count() <= (0 as i64) {
+        return Option::None
+    }
+    return match args_get(0 as i64) {
+        Result::Ok(s) => Option::Some(s),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fun args_all() {
+    let cnt = args_count()
+    let mut out = dyn_empty<str>()
+    let mut i: i64 = 0
+    while i < cnt {
+        match args_get(i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(s) => { out = dyn_push<str>(out, s) },
+        }
+        i = i + (1 as i64)
+    }
+    return Result::Ok(out)
+}
+
+pub fun args_contains(value: &str) {
+    let cnt = args_count()
+    let mut i: i64 = 0
+    while i < cnt {
+        match args_get(i) {
+            Result::Ok(s) => {
+                if str_eq(&s, value) {
+                    return true
+                }
+            },
+            Result::Err(_) => { return false },
+        }
+        i = i + (1 as i64)
+    }
+    return false
+}
+
+pub fun args_program_name() {
+    return match args_first() {
+        Option::Some(p) => path_basename(&p),
+        Option::None => "",
+    }
+}
+
+pub fun args_executable_path() {
+    let mut val: str = ""
+    let rc: i32 = rt_args_exe_path(&mut val)
+    if rc == 0 {
+        return Result::Ok(val)
+    }
+    if rc == -3 {
+        return Result::Err(args_err_capacity())
+    }
+    return Result::Err(args_err_unsupported())
+}
+
+// --- Parsing Helpers ---
+
+pub fun args_is_negative_number(s: &str) {
+    let n = str_len(s)
+    if n < (2 as i64) {
+        return false
+    }
+    if str_byte_at(s, 0 as i64) != 45 {
+        return false
+    }
+    let mut i: i64 = 1
+    let mut saw_digit = false
+    let mut saw_dot = false
+    while i < n {
+        let b = str_byte_at(s, i)
+        if b >= 48 && b <= 57 {
+            saw_digit = true
+        } else if b == 46 {
+            if saw_dot {
+                return false
+            }
+            saw_dot = true
+        } else {
+            return false
+        }
+        i = i + (1 as i64)
+    }
+    return saw_digit
+}
+
+fun args_strip_opt_prefix(name: &str) {
+    let n = str_len(name)
+    if n >= (2 as i64) {
+        if str_byte_at(name, 0 as i64) == 45 {
+            if str_byte_at(name, 1 as i64) == 45 {
+                return str_slice(name, 2 as i64, n)
+            }
+        }
+    }
+    if n >= (1 as i64) {
+        if str_byte_at(name, 0 as i64) == 45 {
+            return str_slice(name, 1 as i64, n)
+        }
+    }
+    return str_slice(name, 0 as i64, n)
+}
+
+fun args_is_option_like(s: &str) {
+    let n = str_len(s)
+    if n < (2 as i64) {
+        return false
+    }
+    if str_byte_at(s, 0 as i64) != 45 {
+        return false
+    }
+    if args_is_negative_number(s) {
+        return false
+    }
+    return true
+}
+
+pub fun args_has_flag(name: &str) {
+    let key = args_strip_opt_prefix(name)
+    let klen = str_len(&key)
+    if klen == (0 as i64) {
+        return false
+    }
+    let cnt = args_count()
+    let mut i: i64 = 1
+    while i < cnt {
+        match args_get(i) {
+            Result::Err(_) => { return false },
+            Result::Ok(tok) => {
+                let tlen = str_len(&tok)
+                if tlen == (2 as i64) {
+                    if str_byte_at(&tok, 0 as i64) == 45 {
+                        if str_byte_at(&tok, 1 as i64) == 45 {
+                            return false
+                        }
+                    }
+                }
+                if tlen >= (3 as i64) {
+                    if str_byte_at(&tok, 0 as i64) == 45 {
+                        if str_byte_at(&tok, 1 as i64) == 45 {
+                            let rest = str_slice(&tok, 2 as i64, tlen)
+                            if str_eq(&rest, &key) {
+                                return true
+                            }
+                            let eq_pos = str_find(&rest, &"=")
+                            if eq_pos > (0 as i64) {
+                                let lhs = str_slice(&rest, 0 as i64, eq_pos)
+                                if str_eq(&lhs, &key) {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                }
+                if tlen >= (2 as i64) {
+                    if str_byte_at(&tok, 0 as i64) == 45 {
+                        if str_byte_at(&tok, 1 as i64) != 45 {
+                            if !args_is_negative_number(&tok) {
+                                let srest = str_slice(&tok, 1 as i64, tlen)
+                                if str_eq(&srest, &key) {
+                                    return true
+                                }
+                                if klen == (1 as i64) {
+                                    if str_find(&srest, &key) >= (0 as i64) {
+                                        return true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        }
+        i = i + (1 as i64)
+    }
+    return false
+}
+
+// Collects all values for `--name=value`, `--name value`, or `-n value` (preserving repeats).
+pub fun args_options(name: &str) {
+    let key = args_strip_opt_prefix(name)
+    if str_len(&key) == (0 as i64) {
+        return Result::Err(args_err_invalid_arg())
+    }
+    let cnt = args_count()
+    let mut vals = dyn_empty<str>()
+    let mut i: i64 = 1
+    while i < cnt {
+        let mut tok: str = ""
+        match args_get(i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(s) => { tok = s },
+        }
+        let tlen = str_len(&tok)
+        if tlen == (2 as i64) {
+            if str_byte_at(&tok, 0 as i64) == 45 {
+                if str_byte_at(&tok, 1 as i64) == 45 {
+                    break
+                }
+            }
+        }
+        let mut is_long = false
+        if tlen >= (3 as i64) {
+            if str_byte_at(&tok, 0 as i64) == 45 {
+                if str_byte_at(&tok, 1 as i64) == 45 {
+                    is_long = true
+                }
+            }
+        }
+        if is_long {
+            let rest = str_slice(&tok, 2 as i64, tlen)
+            let eq_pos = str_find(&rest, &"=")
+            if eq_pos == (0 as i64) {
+                return Result::Err(args_err_invalid_arg())
+            }
+            if eq_pos > (0 as i64) {
+                let lhs = str_slice(&rest, 0 as i64, eq_pos)
+                if str_eq(&lhs, &key) {
+                    let rhs = str_slice(&rest, eq_pos + (1 as i64), str_len(&rest))
+                    vals = dyn_push<str>(vals, rhs)
+                }
+            } else if str_eq(&rest, &key) {
+                if i + (1 as i64) >= cnt {
+                    return Result::Err(args_err_missing_value())
+                }
+                let mut nxt: str = ""
+                match args_get(i + (1 as i64)) {
+                    Result::Err(e) => { return Result::Err(e) },
+                    Result::Ok(s) => { nxt = s },
+                }
+                if args_is_option_like(&nxt) {
+                    return Result::Err(args_err_missing_value())
+                }
+                vals = dyn_push<str>(vals, nxt)
+                i = i + (1 as i64)
+            }
+        } else if tlen >= (2 as i64) {
+            if str_byte_at(&tok, 0 as i64) == 45 {
+                if !args_is_negative_number(&tok) {
+                    let srest = str_slice(&tok, 1 as i64, tlen)
+                    if str_eq(&srest, &key) {
+                        if i + (1 as i64) >= cnt {
+                            return Result::Err(args_err_missing_value())
+                        }
+                        let mut nxt: str = ""
+                        match args_get(i + (1 as i64)) {
+                            Result::Err(e) => { return Result::Err(e) },
+                            Result::Ok(s) => { nxt = s },
+                        }
+                        if args_is_option_like(&nxt) {
+                            return Result::Err(args_err_missing_value())
+                        }
+                        vals = dyn_push<str>(vals, nxt)
+                        i = i + (1 as i64)
+                    }
+                }
+            }
+        }
+        i = i + (1 as i64)
+    }
+    return Result::Ok(vals)
+}
+
+// Returns the last value supplied for `name`, or `None` if absent or missing value.
+pub fun args_option(name: &str) {
+    return match args_options(name) {
+        Result::Err(_) => Option::None,
+        Result::Ok(list) => {
+            let n = dyn_len<str>(&list)
+            if n == (0 as i64) {
+                Option::None
+            } else {
+                Option::Some(dyn_get<str>(&list, n - (1 as i64)))
+            }
+        },
+    }
+}
+
+// Returns positional arguments (negative numbers, bare `-`, non-options, and all tokens after `--`).
+pub fun args_positionals() {
+    let cnt = args_count()
+    let mut out = dyn_empty<str>()
+    let mut after_dd = false
+    let mut i: i64 = 1
+    while i < cnt {
+        let mut tok: str = ""
+        match args_get(i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(s) => { tok = s },
+        }
+        if after_dd {
+            out = dyn_push<str>(out, tok)
+        } else {
+            let tlen = str_len(&tok)
+            let mut is_dd = false
+            if tlen == (2 as i64) {
+                if str_byte_at(&tok, 0 as i64) == 45 {
+                    if str_byte_at(&tok, 1 as i64) == 45 {
+                        is_dd = true
+                    }
+                }
+            }
+            if is_dd {
+                after_dd = true
+            } else if tlen >= (3 as i64) {
+                if str_byte_at(&tok, 0 as i64) == 45 {
+                    if str_byte_at(&tok, 1 as i64) == 45 {
+                        let rest = str_slice(&tok, 2 as i64, tlen)
+                        if str_find(&rest, &"=") == (0 as i64) {
+                            return Result::Err(args_err_invalid_arg())
+                        }
+                    } else {
+                        out = dyn_push<str>(out, tok)
+                    }
+                } else {
+                    out = dyn_push<str>(out, tok)
+                }
+            } else if !args_is_option_like(&tok) {
+                out = dyn_push<str>(out, tok)
+            }
+        }
+        i = i + (1 as i64)
+    }
+    return Result::Ok(out)
+}

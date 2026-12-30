@@ -1,0 +1,458 @@
+// core.fmt: bounded UTF-8-safe string formatting with typed FmtArg and format specifiers.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Design notes:
+// - Falcon does not have variadic function syntax, so `format(fmt, args)` accepts `&DynArr<FmtArg>`
+//   with `format0`, `format1`, `format2`, and `format3` typed convenience wrappers.
+// - Supported specifiers: `{}`, `{:d}`, `{:x}`, `{:X}`, `{:b}`, `{:o}`, `{:f}`, `{:e}`, `{:s}`,
+//   `{:?}`, optional `<`/`>` alignment, `0` zero-padding (numeric), minimum width, `.precision`,
+//   and escaped braces `{{` / `}}`.
+// - Output length is bounded by `FMT_MAX_OUTPUT_BYTES` (4096 bytes) to guarantee bounded stack use.
+// - Width padding counts UTF-8 code points (non-continuation bytes), not raw bytes.
+// - `core.io::Display` writes directly to stdout/stderr; `IntoFmtString` complements it by
+//   producing stack-backed `str` values without duplicating console I/O code.
+import core.string
+import core.strconv
+import core.result
+import core.error
+import core.array
+import core.math
+
+pub const FMT_MAX_OUTPUT_BYTES: i64 = 4096
+
+pub enum FmtArg {
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    Bool(bool),
+    Str(str),
+}
+
+pub fun fmt_arg_i32(value: i32) { return FmtArg::Int(value as i64) }
+pub fun fmt_arg_i64(value: i64) { return FmtArg::Int(value) }
+pub fun fmt_arg_u64(value: u64) { return FmtArg::UInt(value) }
+pub fun fmt_arg_f64(value: f64) { return FmtArg::Float(value) }
+pub fun fmt_arg_bool(value: bool) { return FmtArg::Bool(value) }
+pub fun fmt_arg_str(value: str) { return FmtArg::Str(value) }
+
+// --- Trait-based String Formatting ---
+
+pub trait IntoFmtString {
+    fun to_fmt_string(self) -> str
+}
+
+impl IntoFmtString for i8 {
+    fun to_fmt_string(self) { return i8_to_string(self) }
+}
+
+impl IntoFmtString for i16 {
+    fun to_fmt_string(self) { return i16_to_string(self) }
+}
+
+impl IntoFmtString for i32 {
+    fun to_fmt_string(self) { return i32_to_string(self) }
+}
+
+impl IntoFmtString for i64 {
+    fun to_fmt_string(self) { return i64_to_string(self) }
+}
+
+impl IntoFmtString for u8 {
+    fun to_fmt_string(self) { return u8_to_string(self) }
+}
+
+impl IntoFmtString for u16 {
+    fun to_fmt_string(self) { return u16_to_string(self) }
+}
+
+impl IntoFmtString for u32 {
+    fun to_fmt_string(self) { return u32_to_string(self) }
+}
+
+impl IntoFmtString for u64 {
+    fun to_fmt_string(self) { return u64_to_string(self) }
+}
+
+impl IntoFmtString for f32 {
+    fun to_fmt_string(self) { return f32_to_string(self) }
+}
+
+impl IntoFmtString for f64 {
+    fun to_fmt_string(self) { return f64_to_string(self) }
+}
+
+impl IntoFmtString for bool {
+    fun to_fmt_string(self) { return bool_to_string(self) }
+}
+
+impl IntoFmtString for str {
+    fun to_fmt_string(self) { return self }
+}
+
+pub fun format_to_string<T: IntoFmtString>(value: T) {
+    return value.to_fmt_string()
+}
+
+pub fun format_i32(value: i32) {
+    return i32_to_string(value)
+}
+
+pub fun format_i64(value: i64) {
+    return i64_to_string(value)
+}
+
+pub fun format_f64(value: f64) {
+    return f64_to_string(value)
+}
+
+pub fun format_bool(value: bool) {
+    return bool_to_string(value)
+}
+
+// --- UTF-8 Length & Bounded Appending ---
+
+// Counts UTF-8 Unicode scalar values (bytes whose top two bits are not `10`).
+pub fun fmt_utf8_char_len(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut count: i64 = 0
+    while i < n {
+        let b = str_byte_at(s, i)
+        if (b & 192) != 128 {
+            count = count + (1 as i64)
+        }
+        i = i + (1 as i64)
+    }
+    return count
+}
+
+fun fmt_append_checked(acc: str, piece: &str) {
+    let al = str_len(&acc)
+    let pl = str_len(piece)
+    if al + pl > FMT_MAX_OUTPUT_BYTES {
+        return Result::Err("format output exceeds capacity")
+    }
+    return Result::Ok(str_concat(&acc, piece))
+}
+
+fun fmt_apply_padding(text: str, width: i64, align: i32, zero_pad: bool, is_numeric: bool) {
+    if width <= (0 as i64) {
+        return Result::Ok(text)
+    }
+    let char_len = fmt_utf8_char_len(&text)
+    if width <= char_len {
+        return Result::Ok(text)
+    }
+    let pad_n: i64 = width - char_len
+    if str_len(&text) + pad_n > FMT_MAX_OUTPUT_BYTES {
+        return Result::Err("format output exceeds capacity")
+    }
+    let mut eff_align: i32 = align
+    if eff_align == 0 {
+        if is_numeric {
+            eff_align = 2
+        } else {
+            eff_align = 1
+        }
+    }
+    let mut fill_unit: str = " "
+    if zero_pad {
+        if is_numeric {
+            fill_unit = "0"
+        }
+    }
+    let pad_str = str_repeat(&fill_unit, pad_n)
+    if eff_align == 1 {
+        return Result::Ok(str_concat(&text, &pad_str))
+    }
+    if zero_pad {
+        if is_numeric {
+            if str_len(&text) > (0 as i64) {
+                if str_byte_at(&text, 0 as i64) == 45 {
+                    let minus: str = "-"
+                    let rest = str_slice(&text, 1 as i64, str_len(&text))
+                    let pfx = str_concat(&minus, &pad_str)
+                    return Result::Ok(str_concat(&pfx, &rest))
+                }
+            }
+        }
+    }
+    return Result::Ok(str_concat(&pad_str, &text))
+}
+
+fun fmt_render_arg(arg: FmtArg, spec_code: i32, width: i64, align: i32, zero_pad: bool, prec: i32) {
+    // spec_code: 0=default, 1=d, 2=x, 3=X, 4=b, 5=o, 6=f, 7=e, 8=s, 9=? (debug)
+    let mut is_num = false
+    let mut rendered: Result<str, str> = Result::Err("unsupported format specifier")
+    match arg {
+        FmtArg::Int(v) => {
+            is_num = true
+            if spec_code == 0 || spec_code == 1 || spec_code == 9 {
+                rendered = Result::Ok(i64_to_string(v))
+            } else if spec_code == 2 {
+                rendered = Result::Ok(i64_to_string_radix(v, 16 as u64, false))
+            } else if spec_code == 3 {
+                rendered = Result::Ok(i64_to_string_radix(v, 16 as u64, true))
+            } else if spec_code == 4 {
+                rendered = Result::Ok(i64_to_string_radix(v, 2 as u64, false))
+            } else if spec_code == 5 {
+                rendered = Result::Ok(i64_to_string_radix(v, 8 as u64, false))
+            } else {
+                rendered = Result::Err("integer argument incompatible with specifier")
+            }
+        },
+        FmtArg::UInt(v) => {
+            is_num = true
+            if spec_code == 0 || spec_code == 1 || spec_code == 9 {
+                rendered = Result::Ok(u64_to_string(v))
+            } else if spec_code == 2 {
+                rendered = Result::Ok(u64_to_string_radix(v, 16 as u64, false))
+            } else if spec_code == 3 {
+                rendered = Result::Ok(u64_to_string_radix(v, 16 as u64, true))
+            } else if spec_code == 4 {
+                rendered = Result::Ok(u64_to_string_radix(v, 2 as u64, false))
+            } else if spec_code == 5 {
+                rendered = Result::Ok(u64_to_string_radix(v, 8 as u64, false))
+            } else {
+                rendered = Result::Err("unsigned argument incompatible with specifier")
+            }
+        },
+        FmtArg::Float(v) => {
+            is_num = true
+            if spec_code == 0 || spec_code == 6 || spec_code == 9 {
+                rendered = Result::Ok(f64_to_string_prec(v, prec, false))
+            } else if spec_code == 7 {
+                rendered = Result::Ok(f64_to_string_prec(v, prec, true))
+            } else {
+                rendered = Result::Err("float argument incompatible with specifier")
+            }
+        },
+        FmtArg::Bool(v) => {
+            if spec_code == 0 || spec_code == 9 {
+                rendered = Result::Ok(bool_to_string(v))
+            } else {
+                rendered = Result::Err("bool argument incompatible with specifier")
+            }
+        },
+        FmtArg::Str(s) => {
+            if spec_code == 0 || spec_code == 8 {
+                rendered = Result::Ok(s)
+            } else if spec_code == 9 {
+                let q: str = "\""
+                let inner = str_concat(&q, &s)
+                rendered = Result::Ok(str_concat(&inner, &q))
+            } else {
+                rendered = Result::Err("string argument incompatible with specifier")
+            }
+        },
+    }
+    return match rendered {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(txt) => fmt_apply_padding(txt, width, align, zero_pad, is_num),
+    }
+}
+
+// Formats `fmt` using positional arguments in `args`. Rejects missing/extra args, malformed
+// specifiers, incompatible argument types, and outputs exceeding `FMT_MAX_OUTPUT_BYTES`.
+pub fun format(fmt: str, args: &DynArr<FmtArg>) {
+    let n = str_len(&fmt)
+    let arg_cnt = dyn_len<FmtArg>(args)
+    let mut i: i64 = 0
+    let mut arg_idx: i64 = 0
+    let mut out: str = ""
+    let mut lit_start: i64 = 0
+
+    while i < n {
+        let b = str_byte_at(&fmt, i)
+        if b == 125 {
+            // '}' must be escaped as '}}'
+            if i > lit_start {
+                let lit = str_slice(&fmt, lit_start, i)
+                match fmt_append_checked(out, &lit) {
+                    Result::Ok(next) => { out = next },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+            }
+            if i + (1 as i64) >= n {
+                return Result::Err("unmatched '}' in format string")
+            }
+            if str_byte_at(&fmt, i + (1 as i64)) != 125 {
+                return Result::Err("unmatched '}' in format string")
+            }
+            let rbrace: str = "}"
+            match fmt_append_checked(out, &rbrace) {
+                Result::Ok(next) => { out = next },
+                Result::Err(e) => { return Result::Err(e) },
+            }
+            i = i + (2 as i64)
+            lit_start = i
+        } else if b == 123 {
+            if i > lit_start {
+                let lit = str_slice(&fmt, lit_start, i)
+                match fmt_append_checked(out, &lit) {
+                    Result::Ok(next) => { out = next },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+            }
+            if i + (1 as i64) >= n {
+                return Result::Err("unclosed '{' in format string")
+            }
+            if str_byte_at(&fmt, i + (1 as i64)) == 123 {
+                let lbrace: str = "{"
+                match fmt_append_checked(out, &lbrace) {
+                    Result::Ok(next) => { out = next },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+                i = i + (2 as i64)
+                lit_start = i
+            } else {
+                // Parse placeholder `{[:[<|>][0][width][.prec][type]]}`
+                let mut j: i64 = i + (1 as i64)
+                let mut align: i32 = 0
+                let mut zero_pad = false
+                let mut width: i64 = 0
+                let mut prec: i32 = -1
+                let mut spec_code: i32 = 0
+
+                if str_byte_at(&fmt, j) == 58 {
+                    j = j + (1 as i64)
+                    if j >= n {
+                        return Result::Err("unclosed '{' in format string")
+                    }
+                    let ab = str_byte_at(&fmt, j)
+                    if ab == 60 {
+                        align = 1
+                        j = j + (1 as i64)
+                    } else if ab == 62 {
+                        align = 2
+                        j = j + (1 as i64)
+                    }
+                    if j < n {
+                        if str_byte_at(&fmt, j) == 48 {
+                            zero_pad = true
+                            j = j + (1 as i64)
+                        }
+                    }
+                    while j < n {
+                        let wb = str_byte_at(&fmt, j)
+                        if wb >= 48 && wb <= 57 {
+                            width = width * (10 as i64) + ((wb - 48) as i64)
+                            if width > FMT_MAX_OUTPUT_BYTES {
+                                return Result::Err("format output exceeds capacity")
+                            }
+                            j = j + (1 as i64)
+                        } else {
+                            break
+                        }
+                    }
+                    if j < n {
+                        if str_byte_at(&fmt, j) == 46 {
+                            j = j + (1 as i64)
+                            let mut saw_p = false
+                            let mut pv: i32 = 0
+                            while j < n {
+                                let pb = str_byte_at(&fmt, j)
+                                if pb >= 48 && pb <= 57 {
+                                    saw_p = true
+                                    if pv < 100 {
+                                        pv = pv * 10 + (pb - 48)
+                                    }
+                                    j = j + (1 as i64)
+                                } else {
+                                    break
+                                }
+                            }
+                            if !saw_p {
+                                return Result::Err("missing precision digits in format specifier")
+                            }
+                            if pv > 15 {
+                                pv = 15
+                            }
+                            prec = pv
+                        }
+                    }
+                    if j < n {
+                        let tb = str_byte_at(&fmt, j)
+                        if tb != 125 {
+                            if tb == 100 { spec_code = 1 }
+                            else if tb == 120 { spec_code = 2 }
+                            else if tb == 88 { spec_code = 3 }
+                            else if tb == 98 { spec_code = 4 }
+                            else if tb == 111 { spec_code = 5 }
+                            else if tb == 102 { spec_code = 6 }
+                            else if tb == 101 { spec_code = 7 }
+                            else if tb == 115 { spec_code = 8 }
+                            else if tb == 63 { spec_code = 9 }
+                            else {
+                                return Result::Err("unsupported format specifier")
+                            }
+                            j = j + (1 as i64)
+                        }
+                    }
+                }
+                if j >= n {
+                    return Result::Err("unclosed '{' in format string")
+                }
+                if str_byte_at(&fmt, j) != 125 {
+                    return Result::Err("malformed format specifier")
+                }
+                if arg_idx >= arg_cnt {
+                    return Result::Err("missing format argument")
+                }
+                let arg = dyn_get<FmtArg>(args, arg_idx)
+                arg_idx = arg_idx + (1 as i64)
+                match fmt_render_arg(arg, spec_code, width, align, zero_pad, prec) {
+                    Result::Err(e) => { return Result::Err(e) },
+                    Result::Ok(rendered) => {
+                        match fmt_append_checked(out, &rendered) {
+                            Result::Ok(next) => { out = next },
+                            Result::Err(e) => { return Result::Err(e) },
+                        }
+                    },
+                }
+                i = j + (1 as i64)
+                lit_start = i
+            }
+        } else {
+            i = i + (1 as i64)
+        }
+    }
+
+    if n > lit_start {
+        let tail = str_slice(&fmt, lit_start, n)
+        match fmt_append_checked(out, &tail) {
+            Result::Ok(next) => { out = next },
+            Result::Err(e) => { return Result::Err(e) },
+        }
+    }
+    if arg_idx < arg_cnt {
+        return Result::Err("unused extra format argument")
+    }
+    return Result::Ok(out)
+}
+
+pub fun format0(fmt: str) {
+    let args = dyn_empty<FmtArg>()
+    return format(fmt, &args)
+}
+
+pub fun format1(fmt: str, a: FmtArg) {
+    let mut args = dyn_empty<FmtArg>()
+    args = dyn_push<FmtArg>(args, a)
+    return format(fmt, &args)
+}
+
+pub fun format2(fmt: str, a: FmtArg, b: FmtArg) {
+    let mut args = dyn_empty<FmtArg>()
+    args = dyn_push<FmtArg>(args, a)
+    args = dyn_push<FmtArg>(args, b)
+    return format(fmt, &args)
+}
+
+pub fun format3(fmt: str, a: FmtArg, b: FmtArg, c: FmtArg) {
+    let mut args = dyn_empty<FmtArg>()
+    args = dyn_push<FmtArg>(args, a)
+    args = dyn_push<FmtArg>(args, b)
+    args = dyn_push<FmtArg>(args, c)
+    return format(fmt, &args)
+}

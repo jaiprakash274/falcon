@@ -1,0 +1,456 @@
+// core.char: UTF-8 Unicode scalar value (Char), strict decoding/encoding, and classification.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Unicode coverage note (aligned with Unicode 15.1 ranges):
+// - `char_is_whitespace` covers all 25 Unicode `White_Space` code points.
+// - `char_is_control` covers all C0 (0x00..0x1F), DEL (0x7F), and C1 (0x80..0x9F) controls.
+// - `char_is_alpha`, `char_is_digit`, `char_is_numeric`, `char_is_uppercase`, `char_is_lowercase`,
+//   and `char_is_punctuation` implement a curated documented subset (ASCII, Latin-1, Latin Ext-A/B,
+//   Greek, Cyrillic, Devanagari, CJK Unified, Hiragana, Katakana, Hangul, common digits/punct).
+//   This is NOT a full UnicodeData.txt database.
+import core.string
+import core.option
+import core.result
+import core.error
+
+extern "C" {
+    fun str_from_scalar(cp: u32) -> str
+}
+
+pub struct Char {
+    value: u32,
+}
+
+pub enum Utf8ErrorKind {
+    InvalidLeadingByte,
+    InvalidContinuationByte,
+    TruncatedSequence,
+    OverlongEncoding,
+    SurrogateCodePoint,
+    OutOfRangeCodePoint,
+    InvalidCharIndex,
+    InvalidSliceBounds,
+    CapacityExceeded,
+}
+
+pub struct Utf8Error {
+    kind: Utf8ErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub struct Utf8DecodeResult {
+    ch: Char,
+    byte_len: i64,
+}
+
+pub fun utf8_err_invalid_lead() {
+    return Utf8Error { kind: Utf8ErrorKind::InvalidLeadingByte, code: err_invalid(), message: "invalid UTF-8 leading byte" }
+}
+
+pub fun utf8_err_invalid_cont() {
+    return Utf8Error { kind: Utf8ErrorKind::InvalidContinuationByte, code: err_invalid(), message: "invalid UTF-8 continuation byte" }
+}
+
+pub fun utf8_err_truncated() {
+    return Utf8Error { kind: Utf8ErrorKind::TruncatedSequence, code: err_invalid(), message: "truncated UTF-8 sequence" }
+}
+
+pub fun utf8_err_overlong() {
+    return Utf8Error { kind: Utf8ErrorKind::OverlongEncoding, code: err_invalid(), message: "overlong UTF-8 encoding" }
+}
+
+pub fun utf8_err_surrogate() {
+    return Utf8Error { kind: Utf8ErrorKind::SurrogateCodePoint, code: err_invalid(), message: "UTF-8 surrogate code point is invalid" }
+}
+
+pub fun utf8_err_out_of_range() {
+    return Utf8Error { kind: Utf8ErrorKind::OutOfRangeCodePoint, code: err_invalid(), message: "code point exceeds U+10FFFF" }
+}
+
+pub fun utf8_err_invalid_index() {
+    return Utf8Error { kind: Utf8ErrorKind::InvalidCharIndex, code: err_bounds(), message: "character or byte index out of bounds" }
+}
+
+pub fun utf8_err_invalid_slice() {
+    return Utf8Error { kind: Utf8ErrorKind::InvalidSliceBounds, code: err_bounds(), message: "invalid Unicode slice bounds" }
+}
+
+pub fun utf8_err_capacity() {
+    return Utf8Error { kind: Utf8ErrorKind::CapacityExceeded, code: err_full(), message: "Unicode string output exceeds capacity" }
+}
+
+// --- Scalar Validation & Conversion ---
+
+pub fun char_is_valid(value: u32) {
+    let max_cp: u32 = 1114111 // 0x10FFFF
+    let sur_lo: u32 = 55296   // 0xD800
+    let sur_hi: u32 = 57343   // 0xDFFF
+    if value > max_cp {
+        return false
+    }
+    if value >= sur_lo {
+        if value <= sur_hi {
+            return false
+        }
+    }
+    return true
+}
+
+pub fun char_from_u32(value: u32) {
+    let max_cp: u32 = 1114111
+    let sur_lo: u32 = 55296
+    let sur_hi: u32 = 57343
+    if value > max_cp {
+        return Result::Err(utf8_err_out_of_range())
+    }
+    if value >= sur_lo {
+        if value <= sur_hi {
+            return Result::Err(utf8_err_surrogate())
+        }
+    }
+    return Result::Ok(Char { value: value })
+}
+
+pub fun char_to_u32(ch: Char) {
+    return ch.value
+}
+
+pub fun char_byte_len(ch: Char) {
+    if !char_is_valid(ch.value) {
+        return 0 as i64
+    }
+    if ch.value <= (127 as u32) {
+        return 1 as i64
+    }
+    if ch.value <= (2047 as u32) {
+        return 2 as i64
+    }
+    if ch.value <= (65535 as u32) {
+        return 3 as i64
+    }
+    return 4 as i64
+}
+
+pub fun char_encode_utf8(ch: Char) {
+    let max_cp: u32 = 1114111
+    let sur_lo: u32 = 55296
+    let sur_hi: u32 = 57343
+    if ch.value > max_cp {
+        return Result::Err(utf8_err_out_of_range())
+    }
+    if ch.value >= sur_lo {
+        if ch.value <= sur_hi {
+            return Result::Err(utf8_err_surrogate())
+        }
+    }
+    return Result::Ok(str_from_scalar(ch.value))
+}
+
+pub fun char_to_string(ch: Char) {
+    if !char_is_valid(ch.value) {
+        return ""
+    }
+    return str_from_scalar(ch.value)
+}
+
+// --- Strict RFC 3629 UTF-8 Decoding ---
+
+fun utf8_is_cont(b: i32) {
+    return (b & 192) == 128
+}
+
+// Decodes one UTF-8 scalar starting at `byte_index`. Rejects overlong, surrogate, truncated,
+// invalid continuation, invalid lead, and > U+10FFFF sequences.
+pub fun char_decode_utf8(s: &str, byte_index: i64) {
+    let n = str_len(s)
+    if byte_index < (0 as i64) || byte_index >= n {
+        return Result::Err(utf8_err_invalid_index())
+    }
+    let b0 = str_byte_at(s, byte_index)
+    if b0 < 128 {
+        return Result::Ok(Utf8DecodeResult { ch: Char { value: b0 as u32 }, byte_len: 1 as i64 })
+    }
+    if b0 < 192 {
+        return Result::Err(utf8_err_invalid_lead())
+    }
+    if b0 < 194 {
+        return Result::Err(utf8_err_overlong())
+    }
+    if b0 <= 223 {
+        if byte_index + (1 as i64) >= n {
+            return Result::Err(utf8_err_truncated())
+        }
+        let b1 = str_byte_at(s, byte_index + (1 as i64))
+        if !utf8_is_cont(b1) {
+            return Result::Err(utf8_err_invalid_cont())
+        }
+        let cp: u32 = (((b0 & 31) as u32) << (6 as u32)) | ((b1 & 63) as u32)
+        return Result::Ok(Utf8DecodeResult { ch: Char { value: cp }, byte_len: 2 as i64 })
+    }
+    if b0 <= 239 {
+        if byte_index + (2 as i64) >= n {
+            return Result::Err(utf8_err_truncated())
+        }
+        let b1 = str_byte_at(s, byte_index + (1 as i64))
+        let b2 = str_byte_at(s, byte_index + (2 as i64))
+        if !utf8_is_cont(b1) || !utf8_is_cont(b2) {
+            return Result::Err(utf8_err_invalid_cont())
+        }
+        if b0 == 224 {
+            if b1 < 160 {
+                return Result::Err(utf8_err_overlong())
+            }
+        }
+        if b0 == 237 {
+            if b1 >= 160 {
+                return Result::Err(utf8_err_surrogate())
+            }
+        }
+        let cp: u32 = (((b0 & 15) as u32) << (12 as u32))
+            | (((b1 & 63) as u32) << (6 as u32))
+            | ((b2 & 63) as u32)
+        return Result::Ok(Utf8DecodeResult { ch: Char { value: cp }, byte_len: 3 as i64 })
+    }
+    if b0 <= 244 {
+        if byte_index + (3 as i64) >= n {
+            return Result::Err(utf8_err_truncated())
+        }
+        let b1 = str_byte_at(s, byte_index + (1 as i64))
+        let b2 = str_byte_at(s, byte_index + (2 as i64))
+        let b3 = str_byte_at(s, byte_index + (3 as i64))
+        if !utf8_is_cont(b1) || !utf8_is_cont(b2) || !utf8_is_cont(b3) {
+            return Result::Err(utf8_err_invalid_cont())
+        }
+        if b0 == 240 {
+            if b1 < 144 {
+                return Result::Err(utf8_err_overlong())
+            }
+        }
+        if b0 == 244 {
+            if b1 >= 144 {
+                return Result::Err(utf8_err_out_of_range())
+            }
+        }
+        let cp: u32 = (((b0 & 7) as u32) << (18 as u32))
+            | (((b1 & 63) as u32) << (12 as u32))
+            | (((b2 & 63) as u32) << (6 as u32))
+            | ((b3 & 63) as u32)
+        return Result::Ok(Utf8DecodeResult { ch: Char { value: cp }, byte_len: 4 as i64 })
+    }
+    if b0 <= 247 {
+        return Result::Err(utf8_err_out_of_range())
+    }
+    return Result::Err(utf8_err_invalid_lead())
+}
+
+// Counts Unicode scalar values (NOT grapheme clusters) in `s`, validating UTF-8.
+pub fun char_count(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut count: i64 = 0
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                i = i + dec.byte_len
+                count = count + (1 as i64)
+            },
+        }
+    }
+    return Result::Ok(count)
+}
+
+// Returns the Unicode scalar at character index `index` (NOT byte index).
+pub fun char_at(s: &str, index: i64) {
+    if index < (0 as i64) {
+        return Result::Err(utf8_err_invalid_index())
+    }
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut ci: i64 = 0
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                if ci == index {
+                    return Result::Ok(dec.ch)
+                }
+                i = i + dec.byte_len
+                ci = ci + (1 as i64)
+            },
+        }
+    }
+    return Result::Err(utf8_err_invalid_index())
+}
+
+pub fun char_first(s: &str) {
+    if str_len(s) == (0 as i64) {
+        return Option::None
+    }
+    return match char_decode_utf8(s, 0 as i64) {
+        Result::Ok(dec) => Option::Some(dec.ch),
+        Result::Err(_) => Option::None,
+    }
+}
+
+pub fun char_last(s: &str) {
+    let n = str_len(s)
+    if n == (0 as i64) {
+        return Option::None
+    }
+    let mut i: i64 = 0
+    let mut last_cp: u32 = 0
+    let mut has = false
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(_) => { return Option::None },
+            Result::Ok(dec) => {
+                last_cp = dec.ch.value
+                has = true
+                i = i + dec.byte_len
+            },
+        }
+    }
+    if has {
+        return Option::Some(Char { value: last_cp })
+    }
+    return Option::None
+}
+
+// --- Classification (ASCII vs Curated Unicode 15.1 Subset) ---
+
+pub fun char_is_ascii(ch: Char) {
+    return ch.value <= (127 as u32)
+}
+
+pub fun char_is_ascii_digit(ch: Char) {
+    return ch.value >= (48 as u32) && ch.value <= (57 as u32)
+}
+
+// ASCII digits plus Arabic-Indic, Extended Arabic-Indic, Devanagari, and Fullwidth decimal digits.
+pub fun char_is_digit(ch: Char) {
+    let c = ch.value
+    if c >= (48 as u32) && c <= (57 as u32) { return true }         // ASCII 0-9
+    if c >= (1632 as u32) && c <= (1641 as u32) { return true }     // U+0660..0669
+    if c >= (1776 as u32) && c <= (1785 as u32) { return true }     // U+06F0..06F9
+    if c >= (2406 as u32) && c <= (2415 as u32) { return true }     // U+0966..096F (Devanagari)
+    if c >= (65296 as u32) && c <= (65305 as u32) { return true }   // U+FF10..FF19 (Fullwidth)
+    return false
+}
+
+pub fun char_is_numeric(ch: Char) {
+    if char_is_digit(ch) { return true }
+    let c = ch.value
+    if c == (178 as u32) || c == (179 as u32) || c == (185 as u32) { return true } // ² ³ ¹
+    if c >= (188 as u32) && c <= (190 as u32) { return true }       // ¼ ½ ¾
+    if c == (8304 as u32) { return true }                           // ⁰
+    if c >= (8308 as u32) && c <= (8313 as u32) { return true }     // ⁴..⁹
+    if c >= (8320 as u32) && c <= (8329 as u32) { return true }     // ₀..₉
+    if c >= (8544 as u32) && c <= (8575 as u32) { return true }     // U+2160..217F Roman numerals
+    return false
+}
+
+// Curated letter ranges (ASCII, Latin-1, Latin Ext-A/B, Greek, Cyrillic, Devanagari, CJK, Kana, Hangul).
+pub fun char_is_alpha(ch: Char) {
+    let c = ch.value
+    if c >= (65 as u32) && c <= (90 as u32) { return true }         // A-Z
+    if c >= (97 as u32) && c <= (122 as u32) { return true }        // a-z
+    if c >= (192 as u32) && c <= (214 as u32) { return true }       // U+00C0..00D6
+    if c >= (216 as u32) && c <= (246 as u32) { return true }       // U+00D8..00F6
+    if c >= (248 as u32) && c <= (591 as u32) { return true }       // U+00F8..024F (Latin Ext-A/B)
+    if c == (902 as u32) || c == (908 as u32) { return true }       // Greek Ά, Ό
+    if c >= (904 as u32) && c <= (906 as u32) { return true }       // ΈΉΊ
+    if c >= (910 as u32) && c <= (929 as u32) { return true }       // Ύ..Ρ
+    if c >= (931 as u32) && c <= (974 as u32) { return true }       // Σ..ώ
+    if c >= (1024 as u32) && c <= (1153 as u32) { return true }     // Cyrillic U+0400..0481
+    if c >= (1162 as u32) && c <= (1279 as u32) { return true }     // Cyrillic U+048A..04FF
+    if c >= (2308 as u32) && c <= (2361 as u32) { return true }     // Devanagari U+0904..0939
+    if c >= (2392 as u32) && c <= (2401 as u32) { return true }     // Devanagari U+0958..0961
+    if c >= (12353 as u32) && c <= (12438 as u32) { return true }   // Hiragana
+    if c >= (12449 as u32) && c <= (12538 as u32) { return true }   // Katakana
+    if c >= (19968 as u32) && c <= (40959 as u32) { return true }   // CJK Unified U+4E00..9FFF
+    if c >= (44032 as u32) && c <= (55203 as u32) { return true }   // Hangul U+AC00..D7A3
+    if c == (7838 as u32) { return true }                           // U+1E9E ẞ
+    return false
+}
+
+pub fun char_is_alphanumeric(ch: Char) {
+    return char_is_alpha(ch) || char_is_digit(ch)
+}
+
+// Complete Unicode 15.1 `White_Space` property (25 code points).
+pub fun char_is_whitespace(ch: Char) {
+    let c = ch.value
+    if c == (32 as u32) { return true }                             // SPACE
+    if c >= (9 as u32) && c <= (13 as u32) { return true }          // \t \n \v \f \r
+    if c == (133 as u32) || c == (160 as u32) { return true }       // U+0085 NEL, U+00A0 NBSP
+    if c == (5760 as u32) { return true }                           // U+1680 OGHAM SPACE
+    if c >= (8192 as u32) && c <= (8202 as u32) { return true }     // U+2000..200A
+    if c == (8232 as u32) || c == (8233 as u32) { return true }     // U+2028, U+2029
+    if c == (8239 as u32) || c == (8287 as u32) { return true }     // U+202F, U+205F
+    if c == (12288 as u32) { return true }                          // U+3000 IDEOGRAPHIC SPACE
+    return false
+}
+
+// Complete C0 (0x00..0x1F), DEL (0x7F), and C1 (0x80..0x9F) control characters.
+pub fun char_is_control(ch: Char) {
+    let c = ch.value
+    if c <= (31 as u32) { return true }
+    if c >= (127 as u32) && c <= (159 as u32) { return true }
+    return false
+}
+
+pub fun char_is_uppercase(ch: Char) {
+    let c = ch.value
+    if c >= (65 as u32) && c <= (90 as u32) { return true }         // A-Z
+    if c >= (192 as u32) && c <= (214 as u32) { return true }       // À-Ö
+    if c >= (216 as u32) && c <= (222 as u32) { return true }       // Ø-Þ
+    if c >= (256 as u32) && c <= (302 as u32) { return (c & (1 as u32)) == (0 as u32) } // Latin Ext-A
+    if c >= (306 as u32) && c <= (310 as u32) { return (c & (1 as u32)) == (0 as u32) }
+    if c >= (313 as u32) && c <= (327 as u32) { return (c & (1 as u32)) == (1 as u32) }
+    if c >= (330 as u32) && c <= (374 as u32) { return (c & (1 as u32)) == (0 as u32) }
+    if c == (376 as u32) { return true }                            // Ÿ U+0178
+    if c >= (377 as u32) && c <= (381 as u32) { return (c & (1 as u32)) == (1 as u32) }
+    if c == (902 as u32) || c == (908 as u32) || c == (910 as u32) || c == (911 as u32) { return true }
+    if c >= (904 as u32) && c <= (906 as u32) { return true }
+    if c >= (913 as u32) && c <= (929 as u32) { return true }       // Α-Ρ
+    if c >= (931 as u32) && c <= (939 as u32) { return true }       // Σ-Ϋ
+    if c >= (1024 as u32) && c <= (1071 as u32) { return true }     // Cyrillic Ѐ-Я
+    if c == (7838 as u32) { return true }                           // ẞ U+1E9E
+    return false
+}
+
+pub fun char_is_lowercase(ch: Char) {
+    let c = ch.value
+    if c >= (97 as u32) && c <= (122 as u32) { return true }        // a-z
+    if c >= (223 as u32) && c <= (246 as u32) { return true }       // ß-ö
+    if c >= (248 as u32) && c <= (255 as u32) { return true }       // ø-ÿ
+    if c >= (257 as u32) && c <= (303 as u32) { return (c & (1 as u32)) == (1 as u32) }
+    if c >= (307 as u32) && c <= (311 as u32) { return (c & (1 as u32)) == (1 as u32) }
+    if c >= (314 as u32) && c <= (328 as u32) { return (c & (1 as u32)) == (0 as u32) }
+    if c >= (331 as u32) && c <= (375 as u32) { return (c & (1 as u32)) == (1 as u32) }
+    if c >= (378 as u32) && c <= (382 as u32) { return (c & (1 as u32)) == (0 as u32) }
+    if c >= (940 as u32) && c <= (974 as u32) { return true }       // ά-ώ
+    if c >= (1072 as u32) && c <= (1119 as u32) { return true }     // Cyrillic а-џ
+    return false
+}
+
+pub fun char_is_punctuation(ch: Char) {
+    let c = ch.value
+    if c >= (33 as u32) && c <= (35 as u32) { return true }         // ! " #
+    if c >= (37 as u32) && c <= (42 as u32) { return true }         // % & ' ( ) *
+    if c >= (44 as u32) && c <= (47 as u32) { return true }         // , - . /
+    if c == (58 as u32) || c == (59 as u32) || c == (63 as u32) || c == (64 as u32) { return true }
+    if c >= (91 as u32) && c <= (93 as u32) { return true }         // [ \ ]
+    if c == (95 as u32) || c == (123 as u32) || c == (125 as u32) { return true }
+    if c == (161 as u32) || c == (167 as u32) || c == (171 as u32) { return true } // ¡ § «
+    if c == (182 as u32) || c == (183 as u32) || c == (187 as u32) || c == (191 as u32) { return true }
+    if c == (2404 as u32) || c == (2405 as u32) { return true }     // Devanagari danda । ॥
+    if c >= (8208 as u32) && c <= (8231 as u32) { return true }     // U+2010..2027
+    if c >= (8240 as u32) && c <= (8286 as u32) { return true }     // U+2030..205E
+    if c >= (12289 as u32) && c <= (12291 as u32) { return true }   // CJK 、 。 〃
+    if c >= (12296 as u32) && c <= (12305 as u32) { return true }   // CJK brackets
+    if c >= (12308 as u32) && c <= (12319 as u32) { return true }
+    return false
+}

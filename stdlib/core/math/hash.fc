@@ -1,0 +1,111 @@
+// core.hash: stable, deterministic FNV-1a 64-bit hashing (one-shot and incremental).
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Stability & security notes:
+// - Algorithm: FNV-1a 64-bit (offset basis 0xcbf29ce484222325, prime 0x00000100000001b3).
+// - Unseeded and deterministic: identical inputs always yield identical hashes across runs
+//   and platforms.
+// - Integer hashing (`hash_u32`, `hash_u64`) explicitly encodes bytes in LITTLE-ENDIAN order,
+//   independent of host endianness.
+// - String hashing operates on raw UTF-8 bytes (including embedded zero bytes).
+// - NOT cryptographically secure: do NOT use for passwords, tokens, MACs, or security integrity.
+import core.string
+import core.array
+
+pub struct HashState {
+    h: u64,
+    bytes_hashed: u64,
+}
+
+pub fun hash_state_new() {
+    let basis: u64 = 14695981039346656037
+    let zero: u64 = 0
+    return HashState { h: basis, bytes_hashed: zero }
+}
+
+pub fun hash_state_update_byte(state: &mut HashState, byte: u8) {
+    let prime: u64 = 1099511628211
+    let one: u64 = 1
+    let b: u64 = byte as u64
+    (*state).h = ((*state).h ^ b) * prime
+    (*state).bytes_hashed = (*state).bytes_hashed + one
+}
+
+pub fun hash_state_update(state: &mut HashState, data: &DynArr<u8>) {
+    let n = dyn_len<u8>(data)
+    let prime: u64 = 1099511628211
+    let one: u64 = 1
+    let mut h: u64 = (*state).h
+    let mut count: u64 = (*state).bytes_hashed
+    let mut i: i64 = 0
+    while i < n {
+        let b: u64 = dyn_get<u8>(data, i) as u64
+        h = (h ^ b) * prime
+        count = count + one
+        i = i + (1 as i64)
+    }
+    (*state).h = h
+    (*state).bytes_hashed = count
+}
+
+pub fun hash_state_update_str(state: &mut HashState, value: &str) {
+    let n = str_len(value)
+    let prime: u64 = 1099511628211
+    let one: u64 = 1
+    let mut h: u64 = (*state).h
+    let mut count: u64 = (*state).bytes_hashed
+    let mut i: i64 = 0
+    while i < n {
+        let b: u64 = (str_byte_at(value, i) & 255) as u64
+        h = (h ^ b) * prime
+        count = count + one
+        i = i + (1 as i64)
+    }
+    (*state).h = h
+    (*state).bytes_hashed = count
+}
+
+pub fun hash_state_finish(state: &HashState) {
+    return (*state).h
+}
+
+pub fun hash_state_len(state: &HashState) {
+    return (*state).bytes_hashed
+}
+
+pub fun hash_bytes(data: &DynArr<u8>) {
+    let mut st = hash_state_new()
+    hash_state_update(&mut st, data)
+    return hash_state_finish(&st)
+}
+
+pub fun hash_str(value: &str) {
+    let mut st = hash_state_new()
+    hash_state_update_str(&mut st, value)
+    return hash_state_finish(&st)
+}
+
+// Hashes a 32-bit unsigned integer as 4 bytes in explicit little-endian order.
+pub fun hash_u32(value: u32) {
+    let mut st = hash_state_new()
+    let v: u64 = value as u64
+    let mask: u64 = 255
+    hash_state_update_byte(&mut st, (v & mask) as u8)
+    hash_state_update_byte(&mut st, ((v >> (8 as u64)) & mask) as u8)
+    hash_state_update_byte(&mut st, ((v >> (16 as u64)) & mask) as u8)
+    hash_state_update_byte(&mut st, ((v >> (24 as u64)) & mask) as u8)
+    return hash_state_finish(&st)
+}
+
+// Hashes a 64-bit unsigned integer as 8 bytes in explicit little-endian order.
+pub fun hash_u64(value: u64) {
+    let mut st = hash_state_new()
+    let mask: u64 = 255
+    let mut k: u64 = 0
+    while k < (8 as u64) {
+        let shift: u64 = k * (8 as u64)
+        hash_state_update_byte(&mut st, ((value >> shift) & mask) as u8)
+        k = k + (1 as u64)
+    }
+    return hash_state_finish(&st)
+}

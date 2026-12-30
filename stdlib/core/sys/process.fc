@@ -1,0 +1,248 @@
+// core.process: cross-platform process info, environment, working directory, and child execution.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Security & ABI notes:
+// - `process_spawn`/`process_wait`/`process_run` NEVER invoke a shell; arguments are passed
+//   explicitly via NUL-delimited buffer + count (embedded NUL inside any argument is rejected).
+// - Mutating calls (`process_set_current_directory`, `process_set_environment`,
+//   `process_remove_environment`) return `Result<bool, ProcessError>` (`Ok(true)` on success),
+//   since Falcon does not yet define a zero-sized `Result<(), E>` convention.
+// - `process_exit(code)` calls the `noreturn` runtime exit helper (`ExitProcess` / `_exit`).
+// - `process_exit_code()` returns the exit code of the last waited child process (OS APIs cannot
+//   read the current process's own future exit code before exiting).
+// - Avoid printing environment values directly to logs/diagnostics.
+import core.args
+import core.sys
+import core.string
+import core.array
+import core.option
+import core.result
+import core.error
+import core.path
+
+extern "C" {
+    fun rt_process_ppid() -> i64
+    fun rt_process_exit(code: i32)
+    fun rt_process_last_exit_code() -> i32
+    fun rt_process_env_get(key: &str, out: &mut str) -> i32
+    fun rt_process_env_count() -> i64
+    fun rt_process_env_entry(index: i64, out: &mut str) -> i32
+    fun rt_process_spawn(exe: &str, flat_args: &str, argc: i64) -> i32
+    fun rt_process_wait(handle: i32, out_exit_code: &mut i32) -> i32
+}
+
+pub enum ProcessErrorKind {
+    PermissionDenied,
+    NotFound,
+    InvalidInput,
+    EnvironmentFailure,
+    WorkingDirectoryFailure,
+    SpawnFailure,
+    WaitFailure,
+    Unsupported,
+    Unknown,
+}
+
+pub struct ProcessError {
+    kind: ProcessErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub struct ProcessHandle {
+    id: i32,
+}
+
+pub fun proc_err_permission() {
+    return ProcessError { kind: ProcessErrorKind::PermissionDenied, code: err_permission(), message: "permission denied" }
+}
+
+pub fun proc_err_not_found() {
+    return ProcessError { kind: ProcessErrorKind::NotFound, code: err_not_found(), message: "not found" }
+}
+
+pub fun proc_err_invalid() {
+    return ProcessError { kind: ProcessErrorKind::InvalidInput, code: err_invalid(), message: "invalid input" }
+}
+
+pub fun proc_err_env() {
+    return ProcessError { kind: ProcessErrorKind::EnvironmentFailure, code: err_io(), message: "environment operation failed" }
+}
+
+pub fun proc_err_cwd() {
+    return ProcessError { kind: ProcessErrorKind::WorkingDirectoryFailure, code: err_io(), message: "working directory operation failed" }
+}
+
+pub fun proc_err_spawn() {
+    return ProcessError { kind: ProcessErrorKind::SpawnFailure, code: err_io(), message: "failed to spawn child process" }
+}
+
+pub fun proc_err_wait() {
+    return ProcessError { kind: ProcessErrorKind::WaitFailure, code: err_io(), message: "failed waiting for child process" }
+}
+
+pub fun proc_err_unsupported() {
+    return ProcessError { kind: ProcessErrorKind::Unsupported, code: err_io(), message: "operation unsupported" }
+}
+
+pub fun proc_err_unknown() {
+    return ProcessError { kind: ProcessErrorKind::Unknown, code: err_io(), message: "unknown process error" }
+}
+
+fun proc_map_path_rc(rc: i32, fallback_cwd: bool) {
+    if rc == -1 { return proc_err_invalid() }
+    if rc == -2 { return proc_err_not_found() }
+    if rc == -3 { return proc_err_permission() }
+    if fallback_cwd { return proc_err_cwd() }
+    return proc_err_unknown()
+}
+
+// --- Process Information ---
+
+pub fun process_id() {
+    return sys_pid()
+}
+
+pub fun process_parent_id() {
+    return rt_process_ppid()
+}
+
+pub fun process_exit(code: i32) {
+    rt_process_exit(code)
+}
+
+// Returns the exit code recorded by the most recent `process_wait` / `process_run`.
+pub fun process_exit_code() {
+    return rt_process_last_exit_code()
+}
+
+pub fun process_executable_path() {
+    return match args_executable_path() {
+        Result::Ok(p) => Result::Ok(p),
+        Result::Err(_) => Result::Err(proc_err_unknown()),
+    }
+}
+
+pub fun process_name() {
+    return match process_executable_path() {
+        Result::Ok(p) => Result::Ok(path_basename(&p)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+pub fun process_current_directory() {
+    let cwd = sys_cwd()
+    if str_len(&cwd) == (0 as i64) {
+        return Result::Err(proc_err_cwd())
+    }
+    return Result::Ok(cwd)
+}
+
+pub fun process_set_current_directory(path: &str) {
+    if str_len(path) == (0 as i64) {
+        return Result::Err(proc_err_invalid())
+    }
+    let rc: i32 = sys_set_cwd(path)
+    if rc == 0 {
+        return Result::Ok(true)
+    }
+    return Result::Err(proc_map_path_rc(rc, true))
+}
+
+// --- Environment Variables ---
+
+// Returns `Some(value)` (including `Some("")` for empty variables), or `None` if missing/invalid.
+pub fun process_environment(key: &str) {
+    let mut val: str = ""
+    let rc: i32 = rt_process_env_get(key, &mut val)
+    if rc == 0 {
+        return Option::Some(val)
+    }
+    return Option::None
+}
+
+pub fun process_set_environment(key: &str, value: &str) {
+    let rc: i32 = sys_set_env(key, value)
+    if rc == 0 {
+        return Result::Ok(true)
+    }
+    if rc == -2 { return Result::Err(proc_err_invalid()) }
+    if rc == -3 { return Result::Err(proc_err_env()) }
+    return Result::Err(proc_err_env())
+}
+
+pub fun process_remove_environment(key: &str) {
+    let rc: i32 = sys_remove_env(key)
+    if rc == 0 {
+        return Result::Ok(true)
+    }
+    if rc == -2 { return Result::Err(proc_err_invalid()) }
+    return Result::Err(proc_err_env())
+}
+
+pub fun process_environment_all() {
+    let cnt = rt_process_env_count()
+    let mut out = dyn_empty<str>()
+    let mut i: i64 = 0
+    while i < cnt {
+        let mut entry: str = ""
+        let rc: i32 = rt_process_env_entry(i, &mut entry)
+        if rc == 0 {
+            out = dyn_push<str>(out, entry)
+        } else if rc == -3 {
+            return Result::Err(proc_err_env())
+        }
+        i = i + (1 as i64)
+    }
+    return Result::Ok(out)
+}
+
+// --- Safe Child Process Execution (no shell) ---
+
+pub fun process_spawn(exe: &str, args: &DynArr<str>) {
+    if str_len(exe) == (0 as i64) {
+        return Result::Err(proc_err_invalid())
+    }
+    let argc = dyn_len<str>(args)
+    let nul = str_from_byte(0)
+    let mut flat: str = ""
+    let mut i: i64 = 0
+    while i < argc {
+        let a = dyn_get<str>(args, i)
+        if str_find(&a, &nul) >= (0 as i64) {
+            return Result::Err(proc_err_invalid())
+        }
+        if i > (0 as i64) {
+            flat = str_concat(&flat, &nul)
+        }
+        flat = str_concat(&flat, &a)
+        i = i + (1 as i64)
+    }
+    let rc: i32 = rt_process_spawn(exe, &flat, argc)
+    if rc >= 0 {
+        return Result::Ok(ProcessHandle { id: rc })
+    }
+    if rc == -1 { return Result::Err(proc_err_invalid()) }
+    if rc == -2 { return Result::Err(proc_err_not_found()) }
+    if rc == -3 { return Result::Err(proc_err_permission()) }
+    return Result::Err(proc_err_spawn())
+}
+
+pub fun process_wait(handle: ProcessHandle) {
+    let mut exit_code: i32 = 0
+    let rc: i32 = rt_process_wait(handle.id, &mut exit_code)
+    if rc == 0 {
+        return Result::Ok(exit_code)
+    }
+    if rc == -1 { return Result::Err(proc_err_invalid()) }
+    return Result::Err(proc_err_wait())
+}
+
+pub fun process_run(exe: &str, args: &DynArr<str>) {
+    let mut h = ProcessHandle { id: -1 }
+    match process_spawn(exe, args) {
+        Result::Err(e) => { return Result::Err(e) },
+        Result::Ok(ph) => { h = ph },
+    }
+    return process_wait(h)
+}

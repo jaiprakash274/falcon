@@ -1,0 +1,49 @@
+import core.io
+import core.ptr
+import core.simd
+import core.math
+import core.sys
+import core.time
+
+#[repr(C)]
+struct PacketHeader {
+    magic: u32,
+    version: u16,
+    flags: u16,
+}
+
+union WordOrBytes {
+    word: u32,
+    first: u8,
+}
+
+fun main() {
+    let t0 = Instant::now()
+
+    // 1. C-compatible layout and untagged union.
+    let hdr = PacketHeader { magic: 0x46414C43, version: 1, flags: 0 }
+    let u = WordOrBytes { word: 0x01020304 }
+
+    // 2. Explicit raw pointers and volatile MMIO inside `unsafe`.
+    let mut reg: u32 = 0
+    let mut read_back: u32 = 0
+    unsafe {
+        let p: *u32 = &mut reg as *u32
+        volatile_write_u32(p, 0xCAFE)
+        read_back = volatile_read_u32(p)
+    }
+
+    // 3. Explicit SIMD vector intrinsics lowered directly to LLVM vector IR.
+    let a: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    let b: [f32; 4] = [5.0, 6.0, 7.0, 8.0]
+    let c: [f32; 4] = [0.5, 0.5, 0.5, 0.5]
+    let v = simd_f32x4_fma(a, b, c)
+
+    let root = math_sqrt(2.0)
+    let elapsed = t0.elapsed_ms()
+
+    println("os={sys_os()} arch={sys_arch()} cpus={sys_cpu_count()}")
+    println("header magic=0x{hdr.magic:x} union.first=0x{u.first:x} mmio=0x{read_back:x}")
+    println("simd_fma=({v[0]:.1}, {v[1]:.1}, {v[2]:.1}, {v[3]:.1})")
+    println("sqrt(2)={root:.6} elapsed_ms={elapsed:.3}")
+}

@@ -1,0 +1,1130 @@
+// core.iter: zero-GC, zero-heap, static-dispatch iterator traits, collection iterators,
+// lazy adapters, and short-circuiting consumers.
+//
+// Memory & safety model:
+// - Zero garbage collection, zero general-purpose heap allocation, zero reference counting.
+// - All iterators and adapters are small bounded stack structs specialized statically via
+//   monomorphization (zero vtables, zero boxing, zero dynamic dispatch).
+// - Collection iterators hold immutable borrows (`&DynArr<T>`, `&Stack<T>`, `&Queue<T>`,
+//   `&SliceView<T>`, `&str`) and snapshot `end` length on construction. Falcon's borrow checker
+//   prevents mutating the borrowed collection while the iterator is live.
+// - Mutable iteration yielding `&mut T` is intentionally NOT exposed because `DynArr<T>` uses
+//   value-based `dyn_get`/`dyn_set` rather than returning `&mut T` element references.
+// - Adapters store non-capturing function pointers (`fun(...)`) because Falcon prohibits
+//   capturing closures from escaping into structs (`E0618`/`E0619`).
+// - Associated-type generic functions such as `iter_fold<I, Acc>` and `iter_map<I, B>` should
+//   be called with explicit type arguments (`<I, ...>`) when a parameter mentions `I::Item`.
+// - `StrCharIter` decodes RFC 3629 UTF-8 Unicode scalar values (NOT grapheme clusters) and
+//   emits `Option::Some(Result::Err(err))` before stopping on invalid UTF-8 sequences.
+// - `ChainIter<I>` chains two iterators of the same type `I` because Falcon does not yet support
+//   associated-type equality bounds (`where B::Item == A::Item`) for heterogeneous chaining.
+import core.option
+import core.result
+import core.array
+import core.slice
+import core.collections
+import core.char
+import core.string
+
+// --- Internal Iteration Sink (flat loops, no nested FilterIter::next early-exit) ---
+
+pub trait IterSink<T, Acc> {
+    fun step(&self, acc: Acc, item: T) -> Acc
+}
+
+pub struct CountSink {
+    dummy: i8,
+}
+
+impl<T> IterSink<T, i64> for CountSink {
+    fun step(&self, acc: i64, _item: T) {
+        return acc + (1 as i64)
+    }
+}
+
+pub struct FnSink<T, Acc> {
+    f: fun(Acc, T) -> Acc,
+}
+
+impl<T, Acc> IterSink<T, Acc> for FnSink<T, Acc> {
+    fun step(&self, acc: Acc, item: T) {
+        let f = (*self).f;
+        return f(acc, item)
+    }
+}
+
+pub struct MapSink<T, B, Next> {
+    f: fun(T) -> B,
+    next: Next,
+}
+
+impl<T, B, Acc, Next: IterSink<B, Acc>> IterSink<T, Acc> for MapSink<T, B, Next> {
+    fun step(&self, acc: Acc, item: T) {
+        let f = (*self).f;
+        let next = &(*self).next;
+        return next.step(acc, f(item))
+    }
+}
+
+pub struct FilterSink<T, Next> {
+    pred: fun(T) -> bool,
+    next: Next,
+}
+
+impl<T, Acc, Next: IterSink<T, Acc>> IterSink<T, Acc> for FilterSink<T, Next> {
+    fun step(&self, acc: Acc, item: T) {
+        let pred = (*self).pred;
+        if pred(item) {
+            let next = &(*self).next;
+            return next.step(acc, item)
+        }
+        return acc
+    }
+}
+
+// --- Core Iterator Traits ---
+
+pub trait Iterator {
+    type Item
+    fun next(&mut self) -> Option<Self::Item>
+    fun fold_with<Acc, S: IterSink<Self::Item, Acc>>(self, init: Acc, sink: S) {
+        let mut m = self;
+        let mut acc = init;
+        while true {
+            match m.next() {
+                Option::Some(v) => { acc = sink.step(acc, v) },
+                Option::None => { return acc },
+            }
+        }
+        return acc
+    }
+}
+
+pub trait DoubleEndedIterator: Iterator {
+    fun next_back(&mut self) -> Option<Self::Item>
+}
+
+// --- Adapter Output Types ---
+
+pub struct Enumerated<T> {
+    index: i64,
+    value: T,
+}
+
+pub struct ZipPair<A, B> {
+    first: A,
+    second: B,
+}
+
+// --- Range Iterator ([start, end) half-open over i64) ---
+
+pub struct RangeIter {
+    cur: i64,
+    end: i64,
+}
+
+pub fun range_iter(start: i64, end: i64) {
+    if end < start {
+        return RangeIter { cur: start, end: start }
+    }
+    return RangeIter { cur: start, end: end }
+}
+
+impl Iterator for RangeIter {
+    type Item = i64
+    fun next(&mut self) {
+        let cur = (*self).cur;
+        if cur >= (*self).end {
+            return Option::None
+        }
+        (*self).cur = cur + (1 as i64)
+        return Option::Some(cur)
+    }
+    fun fold_with<Acc, S: IterSink<i64, Acc>>(self, init: Acc, sink: S) {
+        let mut cur = self.cur;
+        let end = self.end;
+        let mut acc = init;
+        while cur < end {
+            acc = sink.step(acc, cur)
+            cur = cur + (1 as i64)
+        }
+        return acc
+    }
+}
+
+impl DoubleEndedIterator for RangeIter {
+    fun next_back(&mut self) {
+        let end = (*self).end;
+        if (*self).cur >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).end = next_end
+        return Option::Some(next_end)
+    }
+}
+
+// --- Generic DynArr<T> Immutable Iterator ---
+
+pub struct DynArrIter<T> {
+    arr: &DynArr<T>,
+    idx: i64,
+    end: i64,
+}
+
+pub fun dyn_arr_iter<T>(arr: &DynArr<T>) {
+    return DynArrIter<T> { arr: arr, idx: 0 as i64, end: dyn_len<T>(arr) }
+}
+
+impl<T> Iterator for DynArrIter<T> {
+    type Item = T
+    fun next(&mut self) {
+        let idx = (*self).idx;
+        if idx >= (*self).end {
+            return Option::None
+        }
+        let v = dyn_get<T>((*self).arr, idx);
+        (*self).idx = idx + (1 as i64)
+        return Option::Some(v)
+    }
+    fun fold_with<Acc, S: IterSink<T, Acc>>(self, init: Acc, sink: S) {
+        let arr = self.arr;
+        let mut idx = self.idx;
+        let end = self.end;
+        let mut acc = init;
+        while idx < end {
+            acc = sink.step(acc, dyn_get<T>(arr, idx))
+            idx = idx + (1 as i64)
+        }
+        return acc
+    }
+}
+
+impl<T> DoubleEndedIterator for DynArrIter<T> {
+    fun next_back(&mut self) {
+        let end = (*self).end;
+        if (*self).idx >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).end = next_end
+        return Option::Some(dyn_get<T>((*self).arr, next_end))
+    }
+}
+
+// --- Legacy DynArrI32 Immutable Iterator ---
+
+pub struct DynArrI32Iter {
+    arr: &DynArrI32,
+    idx: i64,
+    end: i64,
+}
+
+pub fun dyn_arr_i32_iter(arr: &DynArrI32) {
+    return DynArrI32Iter { arr: arr, idx: 0 as i64, end: dyn_i32_len(arr) }
+}
+
+impl Iterator for DynArrI32Iter {
+    type Item = i32
+    fun next(&mut self) {
+        let idx = (*self).idx;
+        if idx >= (*self).end {
+            return Option::None
+        }
+        let v = dyn_i32_get((*self).arr, idx);
+        (*self).idx = idx + (1 as i64)
+        return Option::Some(v)
+    }
+}
+
+impl DoubleEndedIterator for DynArrI32Iter {
+    fun next_back(&mut self) {
+        let end = (*self).end;
+        if (*self).idx >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).end = next_end
+        return Option::Some(dyn_i32_get((*self).arr, next_end))
+    }
+}
+
+// --- Stack<T> Immutable Iterator (LIFO: top -> bottom on next, bottom -> top on next_back) ---
+
+pub struct StackIter<T> {
+    st: &Stack<T>,
+    bot: i64,
+    top: i64,
+}
+
+pub fun stack_iter<T>(st: &Stack<T>) {
+    return StackIter<T> { st: st, bot: 0 as i64, top: stack_len<T>(st) }
+}
+
+impl<T> Iterator for StackIter<T> {
+    type Item = T
+    fun next(&mut self) {
+        let top = (*self).top;
+        if top <= (*self).bot {
+            return Option::None
+        }
+        let next_top = top - (1 as i64);
+        (*self).top = next_top
+        let st = (*self).st;
+        return Option::Some(dyn_get<T>(&(*st).data, next_top))
+    }
+}
+
+impl<T> DoubleEndedIterator for StackIter<T> {
+    fun next_back(&mut self) {
+        let bot = (*self).bot;
+        if bot >= (*self).top {
+            return Option::None
+        }
+        let st = (*self).st;
+        let v = dyn_get<T>(&(*st).data, bot);
+        (*self).bot = bot + (1 as i64)
+        return Option::Some(v)
+    }
+}
+
+// --- Queue<T> Immutable Iterator (FIFO: front -> back on next, back -> front on next_back) ---
+
+pub struct QueueIter<T> {
+    q: &Queue<T>,
+    idx: i64,
+    end: i64,
+}
+
+pub fun queue_iter<T>(q: &Queue<T>) {
+    let n = (*q).len;
+    if n <= (0 as i64) {
+        return QueueIter<T> { q: q, idx: 0 as i64, end: 0 as i64 }
+    }
+    return QueueIter<T> { q: q, idx: 0 as i64, end: n }
+}
+
+impl<T> Iterator for QueueIter<T> {
+    type Item = T
+    fun next(&mut self) {
+        let idx = (*self).idx;
+        if idx >= (*self).end {
+            return Option::None
+        }
+        let q = (*self).q;
+        let phys = ((*q).head + idx) & ((*q).cap - (1 as i64));
+        let v = dyn_get<T>(&(*q).data, phys);
+        (*self).idx = idx + (1 as i64)
+        return Option::Some(v)
+    }
+}
+
+impl<T> DoubleEndedIterator for QueueIter<T> {
+    fun next_back(&mut self) {
+        let end = (*self).end;
+        if (*self).idx >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).end = next_end
+        let q = (*self).q;
+        let phys = ((*q).head + next_end) & ((*q).cap - (1 as i64));
+        return Option::Some(dyn_get<T>(&(*q).data, phys))
+    }
+}
+
+// --- SliceView<T> Immutable Iterator ---
+
+pub struct SliceViewIter<T> {
+    view: &SliceView<T>,
+    idx: i64,
+    end: i64,
+}
+
+pub fun slice_view_iter<T>(view: &SliceView<T>) {
+    return SliceViewIter<T> { view: view, idx: 0 as i64, end: slice_view_len<T>(view) }
+}
+
+impl<T> Iterator for SliceViewIter<T> {
+    type Item = T
+    fun next(&mut self) {
+        let idx = (*self).idx;
+        if idx >= (*self).end {
+            return Option::None
+        }
+        (*self).idx = idx + (1 as i64)
+        return slice_view_get<T>((*self).view, idx)
+    }
+    fun fold_with<Acc, S: IterSink<T, Acc>>(self, init: Acc, sink: S) {
+        let view = self.view;
+        let mut idx = self.idx;
+        let end = self.end;
+        let mut acc = init;
+        while idx < end {
+            match slice_view_get<T>(view, idx) {
+                Option::Some(v) => { acc = sink.step(acc, v) },
+                Option::None => { return acc },
+            }
+            idx = idx + (1 as i64)
+        }
+        return acc
+    }
+}
+
+impl<T> DoubleEndedIterator for SliceViewIter<T> {
+    fun next_back(&mut self) {
+        let end = (*self).end;
+        if (*self).idx >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).end = next_end
+        return slice_view_get<T>((*self).view, next_end)
+    }
+}
+
+// --- UTF-8 Unicode Scalar Iterator (strict RFC 3629, NOT grapheme clusters) ---
+
+pub struct StrCharIter {
+    s: &str,
+    byte_pos: i64,
+    byte_end: i64,
+    done: bool,
+}
+
+pub fun str_char_iter(s: &str) {
+    return StrCharIter { s: s, byte_pos: 0 as i64, byte_end: str_len(s), done: false }
+}
+
+fun char_res_ok(ch: Char) {
+    let r: Result<Char, Utf8Error> = Result::Ok(ch);
+    return Option::Some(r)
+}
+
+fun char_res_err(e: Utf8Error) {
+    let r: Result<Char, Utf8Error> = Result::Err(e);
+    return Option::Some(r)
+}
+
+fun char_res_none() {
+    let n: Option<Result<Char, Utf8Error>> = Option::None;
+    return n
+}
+
+impl Iterator for StrCharIter {
+    type Item = Result<Char, Utf8Error>
+    fun next(&mut self) {
+        if (*self).done {
+            return char_res_none()
+        }
+        let pos = (*self).byte_pos;
+        let end = (*self).byte_end;
+        if pos >= end {
+            (*self).done = true
+            return char_res_none()
+        }
+        let s = (*self).s;
+        return match char_decode_utf8(s, pos) {
+            Result::Ok(dec) => {
+                if pos + dec.byte_len > end {
+                    (*self).done = true
+                    char_res_err(utf8_err_truncated())
+                } else {
+                    (*self).byte_pos = pos + dec.byte_len
+                    char_res_ok(dec.ch)
+                }
+            },
+            Result::Err(e) => {
+                (*self).done = true
+                char_res_err(e)
+            },
+        }
+    }
+}
+
+impl DoubleEndedIterator for StrCharIter {
+    fun next_back(&mut self) {
+        if (*self).done {
+            return char_res_none()
+        }
+        let lo = (*self).byte_pos;
+        let hi = (*self).byte_end;
+        if lo >= hi {
+            (*self).done = true
+            return char_res_none()
+        }
+        let s = (*self).s;
+        let mut start = hi - (1 as i64);
+        let mut stepped: i64 = 0;
+        while start > lo {
+            if stepped >= (3 as i64) {
+                break
+            }
+            let b = str_byte_at(s, start);
+            if (b & 192) != 128 {
+                break
+            }
+            start = start - (1 as i64)
+            stepped = stepped + (1 as i64)
+        }
+        return match char_decode_utf8(s, start) {
+            Result::Ok(dec) => {
+                if start + dec.byte_len != hi {
+                    (*self).done = true
+                    char_res_err(utf8_err_invalid_cont())
+                } else {
+                    (*self).byte_end = start
+                    char_res_ok(dec.ch)
+                }
+            },
+            Result::Err(e) => {
+                (*self).done = true
+                char_res_err(e)
+            },
+        }
+    }
+}
+
+// --- Explicit Byte-Oriented String Iterator (yields raw byte values 0..255) ---
+
+pub struct StrByteIter {
+    s: &str,
+    byte_pos: i64,
+    byte_end: i64,
+}
+
+pub fun str_byte_iter(s: &str) {
+    return StrByteIter { s: s, byte_pos: 0 as i64, byte_end: str_len(s) }
+}
+
+impl Iterator for StrByteIter {
+    type Item = i32
+    fun next(&mut self) {
+        let pos = (*self).byte_pos;
+        if pos >= (*self).byte_end {
+            return Option::None
+        }
+        let b = str_byte_at((*self).s, pos);
+        (*self).byte_pos = pos + (1 as i64)
+        return Option::Some(b)
+    }
+}
+
+impl DoubleEndedIterator for StrByteIter {
+    fun next_back(&mut self) {
+        let end = (*self).byte_end;
+        if (*self).byte_pos >= end {
+            return Option::None
+        }
+        let next_end = end - (1 as i64);
+        (*self).byte_end = next_end
+        return Option::Some(str_byte_at((*self).s, next_end))
+    }
+}
+
+// --- Lazy Zero-Allocation Adapters ---
+
+pub struct MapIter<I: Iterator, B> {
+    inner: I,
+    f: fun(I::Item) -> B,
+}
+
+pub fun iter_map<I: Iterator, B>(it: I, f: fun(I::Item) -> B) {
+    return MapIter<I, B> { inner: it, f: f }
+}
+
+impl<I: Iterator, B> Iterator for MapIter<I, B> {
+    type Item = B
+    fun next(&mut self) {
+        let mut inner = (*self).inner;
+        let res = inner.next();
+        (*self).inner = inner
+        let f = (*self).f;
+        return match res {
+            Option::Some(v) => Option::Some(f(v)),
+            Option::None => Option::None,
+        }
+    }
+    fun fold_with<Acc, S: IterSink<B, Acc>>(self, init: Acc, sink: S) {
+        let ms = MapSink<I::Item, B, S> { f: self.f, next: sink };
+        return self.inner.fold_with(init, ms)
+    }
+}
+
+pub struct FilterIter<I: Iterator> {
+    inner: I,
+    pred: fun(I::Item) -> bool,
+}
+
+pub fun iter_filter<I: Iterator>(it: I, pred: fun(I::Item) -> bool) {
+    return FilterIter<I> { inner: it, pred: pred }
+}
+
+impl<I: Iterator> Iterator for FilterIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        let mut inner = (*self).inner;
+        let pred = (*self).pred;
+        while true {
+            match inner.next() {
+                Option::Some(v) => {
+                    if pred(v) {
+                        (*self).inner = inner
+                        return Option::Some(v)
+                    }
+                },
+                Option::None => {
+                    (*self).inner = inner
+                    return Option::None
+                },
+            }
+        }
+        return Option::None
+    }
+    fun fold_with<Acc, S: IterSink<I::Item, Acc>>(self, init: Acc, sink: S) {
+        let fs = FilterSink<I::Item, S> { pred: self.pred, next: sink };
+        return self.inner.fold_with(init, fs)
+    }
+}
+
+pub struct EnumerateIter<I: Iterator> {
+    inner: I,
+    idx: i64,
+}
+
+pub fun iter_enumerate<I: Iterator>(it: I) {
+    return EnumerateIter<I> { inner: it, idx: 0 as i64 }
+}
+
+impl<I: Iterator> Iterator for EnumerateIter<I> {
+    type Item = Enumerated<I::Item>
+    fun next(&mut self) {
+        let mut inner = (*self).inner;
+        let res = inner.next();
+        (*self).inner = inner
+        return match res {
+            Option::Some(v) => {
+                let i = (*self).idx;
+                (*self).idx = i + (1 as i64)
+                Option::Some(Enumerated<I::Item> { index: i, value: v })
+            },
+            Option::None => Option::None,
+        }
+    }
+}
+
+pub struct TakeIter<I: Iterator> {
+    inner: I,
+    remaining: i64,
+}
+
+pub fun iter_take<I: Iterator>(it: I, count: i64) {
+    let mut rem = count;
+    if rem < (0 as i64) {
+        rem = 0 as i64
+    }
+    return TakeIter<I> { inner: it, remaining: rem }
+}
+
+impl<I: Iterator> Iterator for TakeIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        let rem = (*self).remaining;
+        if rem <= (0 as i64) {
+            return Option::None
+        }
+        (*self).remaining = rem - (1 as i64)
+        let mut inner = (*self).inner;
+        let res = inner.next();
+        (*self).inner = inner
+        return res
+    }
+}
+
+pub struct SkipIter<I: Iterator> {
+    inner: I,
+    to_skip: i64,
+}
+
+pub fun iter_skip<I: Iterator>(it: I, count: i64) {
+    let mut rem = count;
+    if rem < (0 as i64) {
+        rem = 0 as i64
+    }
+    return SkipIter<I> { inner: it, to_skip: rem }
+}
+
+impl<I: Iterator> Iterator for SkipIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        let mut inner = (*self).inner;
+        let mut rem = (*self).to_skip;
+        while rem > (0 as i64) {
+            match inner.next() {
+                Option::Some(_) => { rem = rem - (1 as i64) },
+                Option::None => {
+                    (*self).to_skip = 0 as i64
+                    (*self).inner = inner
+                    return Option::None
+                },
+            }
+        }
+        (*self).to_skip = 0 as i64
+        let res = inner.next();
+        (*self).inner = inner
+        return res
+    }
+}
+
+// Yields the first item, then advances by `step`. Non-positive `step` yields empty safely.
+pub struct StepByIter<I: Iterator> {
+    inner: I,
+    step: i64,
+    first: bool,
+    done: bool,
+}
+
+pub fun iter_step_by<I: Iterator>(it: I, step: i64) {
+    if step <= (0 as i64) {
+        return StepByIter<I> { inner: it, step: 0 as i64, first: false, done: true }
+    }
+    return StepByIter<I> { inner: it, step: step, first: true, done: false }
+}
+
+impl<I: Iterator> Iterator for StepByIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        if (*self).done {
+            return Option::None
+        }
+        let mut inner = (*self).inner;
+        if (*self).first {
+            (*self).first = false
+            let res = inner.next();
+            (*self).inner = inner
+            return match res {
+                Option::Some(v) => Option::Some(v),
+                Option::None => {
+                    (*self).done = true
+                    Option::None
+                },
+            }
+        }
+        let skip_cnt = (*self).step - (1 as i64);
+        let mut i: i64 = 0;
+        while i < skip_cnt {
+            match inner.next() {
+                Option::Some(_) => { i = i + (1 as i64) },
+                Option::None => {
+                    (*self).done = true
+                    (*self).inner = inner
+                    return Option::None
+                },
+            }
+        }
+        let res = inner.next();
+        (*self).inner = inner
+        return match res {
+            Option::Some(v) => Option::Some(v),
+            Option::None => {
+                (*self).done = true
+                Option::None
+            },
+        }
+    }
+}
+
+pub struct RevIter<I: DoubleEndedIterator> {
+    inner: I,
+}
+
+pub fun iter_rev<I: DoubleEndedIterator>(it: I) {
+    return RevIter<I> { inner: it }
+}
+
+impl<I: DoubleEndedIterator> Iterator for RevIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        let mut inner = (*self).inner;
+        let res = inner.next_back();
+        (*self).inner = inner
+        return res
+    }
+}
+
+// Homogeneous chain of two iterators of the same type `I`.
+pub struct ChainIter<I: Iterator> {
+    first: I,
+    second: I,
+    first_done: bool,
+}
+
+pub fun iter_chain<I: Iterator>(first: I, second: I) {
+    return ChainIter<I> { first: first, second: second, first_done: false }
+}
+
+impl<I: Iterator> Iterator for ChainIter<I> {
+    type Item = I::Item
+    fun next(&mut self) {
+        if !(*self).first_done {
+            let mut a = (*self).first;
+            let ra = a.next();
+            (*self).first = a
+            match ra {
+                Option::Some(v) => { return Option::Some(v) },
+                Option::None => { (*self).first_done = true },
+            }
+        }
+        let mut b = (*self).second;
+        let rb = b.next();
+        (*self).second = b
+        return rb
+    }
+}
+
+pub struct ZipIter<A: Iterator, B: Iterator> {
+    a: A,
+    b: B,
+    done: bool,
+}
+
+pub fun iter_zip<A: Iterator, B: Iterator>(a: A, b: B) {
+    return ZipIter<A, B> { a: a, b: b, done: false }
+}
+
+impl<A: Iterator, B: Iterator> Iterator for ZipIter<A, B> {
+    type Item = ZipPair<A::Item, B::Item>
+    fun next(&mut self) {
+        if (*self).done {
+            return Option::None
+        }
+        let mut a = (*self).a;
+        let ra = a.next();
+        (*self).a = a
+        return match ra {
+            Option::None => {
+                (*self).done = true
+                Option::None
+            },
+            Option::Some(va) => {
+                let mut b = (*self).b;
+                let rb = b.next();
+                (*self).b = b
+                match rb {
+                    Option::None => {
+                        (*self).done = true
+                        Option::None
+                    },
+                    Option::Some(vb) => Option::Some(ZipPair<A::Item, B::Item> { first: va, second: vb }),
+                }
+            },
+        }
+    }
+}
+
+// --- Static-Dispatch Iterator Consumers ---
+
+pub fun iter_count<I: Iterator>(it: I) {
+    return it.fold_with(0 as i64, CountSink { dummy: 0 as i8 })
+}
+
+pub fun iter_fold<I: Iterator, Acc>(it: I, init: Acc, f: fun(Acc, I::Item) -> Acc) {
+    return it.fold_with(init, FnSink<I::Item, Acc> { f: f })
+}
+
+pub fun iter_reduce<I: Iterator>(it: I, f: fun(I::Item, I::Item) -> I::Item) {
+    let mut m = it;
+    let first = m.next();
+    return match first {
+        Option::None => Option::None,
+        Option::Some(init_val) => {
+            let mut acc = init_val;
+            while true {
+                match m.next() {
+                    Option::Some(v) => { acc = f(acc, v) },
+                    Option::None => { break },
+                }
+            }
+            Option::Some(acc)
+        },
+    }
+}
+
+pub fun iter_any<I: Iterator>(it: I, pred: fun(I::Item) -> bool) {
+    let mut m = it;
+    while true {
+        match m.next() {
+            Option::Some(v) => {
+                if pred(v) {
+                    return true
+                }
+            },
+            Option::None => { return false },
+        }
+    }
+    return false
+}
+
+pub fun iter_all<I: Iterator>(it: I, pred: fun(I::Item) -> bool) {
+    let mut m = it;
+    while true {
+        match m.next() {
+            Option::Some(v) => {
+                if !pred(v) {
+                    return false
+                }
+            },
+            Option::None => { return true },
+        }
+    }
+    return true
+}
+
+pub fun iter_find<I: Iterator>(it: I, pred: fun(I::Item) -> bool) {
+    let mut m = it;
+    while true {
+        match m.next() {
+            Option::Some(v) => {
+                if pred(v) {
+                    return Option::Some(v)
+                }
+            },
+            Option::None => { return Option::None },
+        }
+    }
+    return Option::None
+}
+
+pub fun iter_position<I: Iterator>(it: I, pred: fun(I::Item) -> bool) {
+    let mut m = it;
+    let mut idx: i64 = 0;
+    while true {
+        match m.next() {
+            Option::Some(v) => {
+                if pred(v) {
+                    return Option::Some(idx)
+                }
+                idx = idx + (1 as i64)
+            },
+            Option::None => { return Option::None },
+        }
+    }
+    return Option::None
+}
+
+pub fun iter_last<I: Iterator>(it: I) {
+    let mut m = it;
+    let mut last: Option<I::Item> = Option::None;
+    while true {
+        match m.next() {
+            Option::Some(v) => { last = Option::Some(v) },
+            Option::None => { return last },
+        }
+    }
+    return last
+}
+
+pub fun iter_nth<I: Iterator>(it: I, index: i64) {
+    if index < (0 as i64) {
+        return Option::None
+    }
+    let mut m = it;
+    let mut idx: i64 = 0;
+    while true {
+        match m.next() {
+            Option::Some(v) => {
+                if idx == index {
+                    return Option::Some(v)
+                }
+                idx = idx + (1 as i64)
+            },
+            Option::None => { return Option::None },
+        }
+    }
+    return Option::None
+}
+
+// --- Unicode String Iterator Helpers ---
+
+pub fun str_iter_count_chars(s: &str) {
+    let mut it = str_char_iter(s);
+    let mut count: i64 = 0;
+    while true {
+        match it.next() {
+            Option::Some(res) => {
+                match res {
+                    Result::Ok(_) => { count = count + (1 as i64) },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+            },
+            Option::None => { return Result::Ok(count) },
+        }
+    }
+    return Result::Ok(count)
+}
+
+pub fun str_iter_find_char(s: &str, needle: Char) {
+    let mut it = str_char_iter(s);
+    let mut idx: i64 = 0;
+    while true {
+        match it.next() {
+            Option::Some(res) => {
+                match res {
+                    Result::Ok(ch) => {
+                        if ch.value == needle.value {
+                            return Result::Ok(Option::Some(idx))
+                        }
+                        idx = idx + (1 as i64)
+                    },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+            },
+            Option::None => { return Result::Ok(Option::None) },
+        }
+    }
+    return Result::Ok(Option::None)
+}
+
+// Bounded UTF-8 scalar filter (max 4096 bytes output, matching `core.unicode`).
+// Uses StringBuilder (O(n) amortized) instead of repeated O(n^2) str_concat.
+pub fun str_iter_filter_chars(s: &str, pred: fun(Char) -> bool) {
+    let mut it = str_char_iter(s);
+    let mut sb = sb_new();
+    while true {
+        match it.next() {
+            Option::Some(res) => {
+                match res {
+                    Result::Ok(ch) => {
+                        if pred(ch) {
+                            let piece = char_to_string(ch);
+                            if sb_len(&sb) + str_len(&piece) > (4096 as i64) {
+                                return Result::Err(utf8_err_capacity())
+                            }
+                            sb_push_str(&mut sb, &piece)
+                        }
+                    },
+                    Result::Err(e) => { return Result::Err(e) },
+                }
+            },
+            Option::None => { return Result::Ok(sb_build(&sb)) },
+        }
+    }
+    return Result::Ok(sb_build(&sb))
+}
+
+// --- Method-Call Ergonomics (mirrors Option<T>/Result<T, E> inherent impl style) ---
+
+impl RangeIter {
+    pub fun map<B>(self, f: fun(i64) -> B) { return iter_map<RangeIter, B>(self, f) }
+    pub fun filter(self, pred: fun(i64) -> bool) { return iter_filter<RangeIter>(self, pred) }
+    pub fun enumerate(self) { return iter_enumerate<RangeIter>(self) }
+    pub fun take(self, n: i64) { return iter_take<RangeIter>(self, n) }
+    pub fun skip(self, n: i64) { return iter_skip<RangeIter>(self, n) }
+    pub fun step_by(self, step: i64) { return iter_step_by<RangeIter>(self, step) }
+    pub fun rev(self) { return iter_rev<RangeIter>(self) }
+    pub fun chain(self, other: RangeIter) { return iter_chain<RangeIter>(self, other) }
+    pub fun count(self) { return iter_count<RangeIter>(self) }
+    pub fun fold<Acc>(self, init: Acc, f: fun(Acc, i64) -> Acc) { return iter_fold<RangeIter, Acc>(self, init, f) }
+    pub fun reduce(self, f: fun(i64, i64) -> i64) { return iter_reduce<RangeIter>(self, f) }
+    pub fun any(self, pred: fun(i64) -> bool) { return iter_any<RangeIter>(self, pred) }
+    pub fun all(self, pred: fun(i64) -> bool) { return iter_all<RangeIter>(self, pred) }
+    pub fun find(self, pred: fun(i64) -> bool) { return iter_find<RangeIter>(self, pred) }
+    pub fun position(self, pred: fun(i64) -> bool) { return iter_position<RangeIter>(self, pred) }
+    pub fun last(self) { return iter_last<RangeIter>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<RangeIter>(self, index) }
+}
+
+impl<T> DynArrIter<T> {
+    pub fun map<B>(self, f: fun(T) -> B) { return iter_map<DynArrIter<T>, B>(self, f) }
+    pub fun filter(self, pred: fun(T) -> bool) { return iter_filter<DynArrIter<T>>(self, pred) }
+    pub fun enumerate(self) { return iter_enumerate<DynArrIter<T>>(self) }
+    pub fun take(self, n: i64) { return iter_take<DynArrIter<T>>(self, n) }
+    pub fun skip(self, n: i64) { return iter_skip<DynArrIter<T>>(self, n) }
+    pub fun step_by(self, step: i64) { return iter_step_by<DynArrIter<T>>(self, step) }
+    pub fun rev(self) { return iter_rev<DynArrIter<T>>(self) }
+    pub fun chain(self, other: DynArrIter<T>) { return iter_chain<DynArrIter<T>>(self, other) }
+    pub fun count(self) { return iter_count<DynArrIter<T>>(self) }
+    pub fun fold<Acc>(self, init: Acc, f: fun(Acc, T) -> Acc) { return iter_fold<DynArrIter<T>, Acc>(self, init, f) }
+    pub fun reduce(self, f: fun(T, T) -> T) { return iter_reduce<DynArrIter<T>>(self, f) }
+    pub fun any(self, pred: fun(T) -> bool) { return iter_any<DynArrIter<T>>(self, pred) }
+    pub fun all(self, pred: fun(T) -> bool) { return iter_all<DynArrIter<T>>(self, pred) }
+    pub fun find(self, pred: fun(T) -> bool) { return iter_find<DynArrIter<T>>(self, pred) }
+    pub fun position(self, pred: fun(T) -> bool) { return iter_position<DynArrIter<T>>(self, pred) }
+    pub fun last(self) { return iter_last<DynArrIter<T>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<DynArrIter<T>>(self, index) }
+}
+
+impl<I: Iterator, B> MapIter<I, B> {
+    pub fun map<C>(self, f: fun(B) -> C) { return iter_map<MapIter<I, B>, C>(self, f) }
+    pub fun filter(self, pred: fun(B) -> bool) { return iter_filter<MapIter<I, B>>(self, pred) }
+    pub fun take(self, n: i64) { return iter_take<MapIter<I, B>>(self, n) }
+    pub fun skip(self, n: i64) { return iter_skip<MapIter<I, B>>(self, n) }
+    pub fun step_by(self, step: i64) { return iter_step_by<MapIter<I, B>>(self, step) }
+    pub fun enumerate(self) { return iter_enumerate<MapIter<I, B>>(self) }
+    pub fun count(self) { return iter_count<MapIter<I, B>>(self) }
+    pub fun fold<Acc>(self, init: Acc, f: fun(Acc, B) -> Acc) { return iter_fold<MapIter<I, B>, Acc>(self, init, f) }
+    pub fun any(self, pred: fun(B) -> bool) { return iter_any<MapIter<I, B>>(self, pred) }
+    pub fun all(self, pred: fun(B) -> bool) { return iter_all<MapIter<I, B>>(self, pred) }
+    pub fun find(self, pred: fun(B) -> bool) { return iter_find<MapIter<I, B>>(self, pred) }
+    pub fun last(self) { return iter_last<MapIter<I, B>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<MapIter<I, B>>(self, index) }
+}
+
+impl<I: Iterator> FilterIter<I> {
+    pub fun map<B>(self, f: fun(I::Item) -> B) { return iter_map<FilterIter<I>, B>(self, f) }
+    pub fun filter(self, pred: fun(I::Item) -> bool) { return iter_filter<FilterIter<I>>(self, pred) }
+    pub fun take(self, n: i64) { return iter_take<FilterIter<I>>(self, n) }
+    pub fun skip(self, n: i64) { return iter_skip<FilterIter<I>>(self, n) }
+    pub fun step_by(self, step: i64) { return iter_step_by<FilterIter<I>>(self, step) }
+    pub fun enumerate(self) { return iter_enumerate<FilterIter<I>>(self) }
+    pub fun count(self) { return iter_count<FilterIter<I>>(self) }
+    pub fun fold<Acc>(self, init: Acc, f: fun(Acc, I::Item) -> Acc) { return iter_fold<FilterIter<I>, Acc>(self, init, f) }
+    pub fun any(self, pred: fun(I::Item) -> bool) { return iter_any<FilterIter<I>>(self, pred) }
+    pub fun all(self, pred: fun(I::Item) -> bool) { return iter_all<FilterIter<I>>(self, pred) }
+    pub fun find(self, pred: fun(I::Item) -> bool) { return iter_find<FilterIter<I>>(self, pred) }
+    pub fun position(self, pred: fun(I::Item) -> bool) { return iter_position<FilterIter<I>>(self, pred) }
+    pub fun last(self) { return iter_last<FilterIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<FilterIter<I>>(self, index) }
+}
+
+impl<I: Iterator> TakeIter<I> {
+    pub fun count(self) { return iter_count<TakeIter<I>>(self) }
+    pub fun last(self) { return iter_last<TakeIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<TakeIter<I>>(self, index) }
+}
+
+impl<I: Iterator> SkipIter<I> {
+    pub fun count(self) { return iter_count<SkipIter<I>>(self) }
+    pub fun last(self) { return iter_last<SkipIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<SkipIter<I>>(self, index) }
+}
+
+impl<I: Iterator> StepByIter<I> {
+    pub fun count(self) { return iter_count<StepByIter<I>>(self) }
+    pub fun last(self) { return iter_last<StepByIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<StepByIter<I>>(self, index) }
+}
+
+impl<I: Iterator> EnumerateIter<I> {
+    pub fun count(self) { return iter_count<EnumerateIter<I>>(self) }
+    pub fun last(self) { return iter_last<EnumerateIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<EnumerateIter<I>>(self, index) }
+}
+
+impl<I: DoubleEndedIterator> RevIter<I> {
+    pub fun count(self) { return iter_count<RevIter<I>>(self) }
+    pub fun last(self) { return iter_last<RevIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<RevIter<I>>(self, index) }
+}
+
+impl<I: Iterator> ChainIter<I> {
+    pub fun count(self) { return iter_count<ChainIter<I>>(self) }
+    pub fun last(self) { return iter_last<ChainIter<I>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<ChainIter<I>>(self, index) }
+}
+
+impl<A: Iterator, B: Iterator> ZipIter<A, B> {
+    pub fun count(self) { return iter_count<ZipIter<A, B>>(self) }
+    pub fun last(self) { return iter_last<ZipIter<A, B>>(self) }
+    pub fun nth(self, index: i64) { return iter_nth<ZipIter<A, B>>(self, index) }
+}

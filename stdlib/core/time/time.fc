@@ -1,0 +1,385 @@
+// core.time: monotonic clock, UTC wall-clock timestamps, sleep, Duration, and Instant.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Clock semantics:
+// - Monotonic functions (`time_monotonic_*`, `time_elapsed_*`, `Instant`) read an OS monotonic
+//   clock guaranteed never to move backwards. Values are relative to an arbitrary epoch and MUST
+//   NOT be mixed with Unix wall-clock timestamps.
+// - Wall-clock `time_now_ms()` returns UTC milliseconds since the Unix epoch (1970-01-01T00:00:00Z).
+// - Clock failures return `-1` for monotonic functions and `I64_MIN` for `time_now_ms()`.
+// - `Duration` stores floor-normalized `(secs, nanos)` with `nanos` always in `[0, 999999999]`,
+//   so value = `secs * 1_000_000_000 + nanos` identically for positive, zero, and negative values.
+import core.numeric
+import core.comparison
+import core.error
+import core.option
+import core.result
+
+pub const NS_PER_US: i64 = 1000
+pub const NS_PER_MS: i64 = 1000000
+pub const NS_PER_SEC: i64 = 1000000000
+pub const US_PER_SEC: i64 = 1000000
+pub const MS_PER_SEC: i64 = 1000
+
+extern "C" {
+    fun rt_time_monotonic_ns(out_ns: &mut i64) -> i32
+    fun rt_time_wall_ns(out_ns: &mut i64) -> i32
+    fun rt_time_sleep_ns(duration_ns: i64) -> i32
+}
+
+// --- Monotonic & Wall-Clock Queries ---
+
+// Returns current monotonic timestamp in nanoseconds, or `-1` on clock failure.
+pub fun time_monotonic_ns() {
+    let mut ns: i64 = 0
+    let rc: i32 = rt_time_monotonic_ns(&mut ns)
+    if rc != 0 || ns < (0 as i64) {
+        return -1 as i64
+    }
+    return ns
+}
+
+// Returns current monotonic timestamp in microseconds, or `-1` on clock failure.
+pub fun time_monotonic_us() {
+    let ns = time_monotonic_ns()
+    if ns < (0 as i64) {
+        return -1 as i64
+    }
+    return ns / NS_PER_US
+}
+
+// Returns current monotonic timestamp in milliseconds, or `-1` on clock failure.
+pub fun time_monotonic_ms() {
+    let ns = time_monotonic_ns()
+    if ns < (0 as i64) {
+        return -1 as i64
+    }
+    return ns / NS_PER_MS
+}
+
+// Checked UTC Unix wall-clock timestamp in nanoseconds (used by `core.datetime`).
+pub fun time_wall_ns_checked() {
+    let mut ns: i64 = 0
+    let rc: i32 = rt_time_wall_ns(&mut ns)
+    if rc != 0 {
+        return Result::Err(err_io())
+    }
+    return Result::Ok(ns)
+}
+
+// Returns current UTC Unix wall-clock timestamp in milliseconds since 1970-01-01T00:00:00Z.
+// Returns `I64_MIN` on platform clock failure.
+pub fun time_now_ms() {
+    let mut ns: i64 = 0
+    let rc: i32 = rt_time_wall_ns(&mut ns)
+    if rc != 0 {
+        let min_v: i64 = (-9223372036854775807) - 1
+        return min_v
+    }
+    let mut ms: i64 = ns / NS_PER_MS
+    let rem: i64 = ns % NS_PER_MS
+    if rem < (0 as i64) {
+        ms = ms - (1 as i64)
+    }
+    return ms
+}
+
+// Sleeps for at least `duration` nanoseconds. Returns 0 on success, -1 on negative duration/error.
+pub fun time_sleep_ns(duration: i64) {
+    return rt_time_sleep_ns(duration)
+}
+
+// Sleeps for at least `duration` milliseconds. Returns 0 on success, -1 on negative/overflow/error.
+pub fun time_sleep_ms(duration: i64) {
+    if duration < (0 as i64) {
+        return -1
+    }
+    if duration == (0 as i64) {
+        return 0
+    }
+    if !checked_mul_ok_i64(duration, NS_PER_MS) {
+        return -1
+    }
+    return rt_time_sleep_ns(duration * NS_PER_MS)
+}
+
+// Returns elapsed monotonic nanoseconds since `start`, clamped at 0 if reversed, or -1 on error.
+pub fun time_elapsed_ns(start: i64) {
+    let now = time_monotonic_ns()
+    if now < (0 as i64) || start < (0 as i64) {
+        return -1 as i64
+    }
+    if now <= start {
+        return 0 as i64
+    }
+    return now - start
+}
+
+// Returns elapsed monotonic milliseconds since `start`, clamped at 0 if reversed, or -1 on error.
+pub fun time_elapsed_ms(start: i64) {
+    let now = time_monotonic_ms()
+    if now < (0 as i64) || start < (0 as i64) {
+        return -1 as i64
+    }
+    if now <= start {
+        return 0 as i64
+    }
+    return now - start
+}
+
+// --- Duration ---
+
+pub struct Duration {
+    secs: i64,
+    nanos: i64,
+}
+
+pub fun duration_zero() {
+    return Duration { secs: 0 as i64, nanos: 0 as i64 }
+}
+
+// Normalizes arbitrary `(secs, nanos)` into `nanos` in `[0, 999999999]` with overflow check.
+pub fun duration_normalize(secs: i64, nanos: i64) {
+    let mut carry: i64 = nanos / NS_PER_SEC
+    let mut rem: i64 = nanos % NS_PER_SEC
+    if rem < (0 as i64) {
+        rem = rem + NS_PER_SEC
+        carry = carry - (1 as i64)
+    }
+    if !checked_add_ok_i64(secs, carry) {
+        return Result::Err(err_overflow())
+    }
+    return Result::Ok(Duration { secs: secs + carry, nanos: rem })
+}
+
+pub fun duration_from_ns(ns: i64) {
+    let mut s: i64 = ns / NS_PER_SEC
+    let mut n: i64 = ns % NS_PER_SEC
+    if n < (0 as i64) {
+        s = s - (1 as i64)
+        n = n + NS_PER_SEC
+    }
+    return Duration { secs: s, nanos: n }
+}
+
+pub fun duration_from_us(us: i64) {
+    let mut s: i64 = us / US_PER_SEC
+    let mut r: i64 = us % US_PER_SEC
+    if r < (0 as i64) {
+        s = s - (1 as i64)
+        r = r + US_PER_SEC
+    }
+    return Duration { secs: s, nanos: r * NS_PER_US }
+}
+
+pub fun duration_from_ms(ms: i64) {
+    let mut s: i64 = ms / MS_PER_SEC
+    let mut r: i64 = ms % MS_PER_SEC
+    if r < (0 as i64) {
+        s = s - (1 as i64)
+        r = r + MS_PER_SEC
+    }
+    return Duration { secs: s, nanos: r * NS_PER_MS }
+}
+
+pub fun duration_from_secs(secs: i64) {
+    return Duration { secs: secs, nanos: 0 as i64 }
+}
+
+// Converts `Duration` to total nanoseconds, returning `Err(err_overflow())` if out of `i64` range.
+pub fun duration_as_ns(d: Duration) {
+    if d.nanos < (0 as i64) || d.nanos >= NS_PER_SEC {
+        return Result::Err(err_invalid())
+    }
+    let min_secs: i64 = -9223372037
+    let min_rem: i64 = 145224192
+    if d.secs == min_secs {
+        if d.nanos >= min_rem {
+            let min_v: i64 = (-9223372036854775807) - 1
+            return Result::Ok(min_v + (d.nanos - min_rem))
+        }
+        return Result::Err(err_overflow())
+    }
+    if !checked_mul_ok_i64(d.secs, NS_PER_SEC) {
+        return Result::Err(err_overflow())
+    }
+    let base: i64 = d.secs * NS_PER_SEC
+    if !checked_add_ok_i64(base, d.nanos) {
+        return Result::Err(err_overflow())
+    }
+    return Result::Ok(base + d.nanos)
+}
+
+// Converts `Duration` to floor microseconds, returning `Err(err_overflow())` if out of `i64` range.
+pub fun duration_as_us(d: Duration) {
+    if d.nanos < (0 as i64) || d.nanos >= NS_PER_SEC {
+        return Result::Err(err_invalid())
+    }
+    let sub: i64 = d.nanos / NS_PER_US
+    let min_secs: i64 = -9223372036855
+    let min_sub: i64 = 224192
+    if d.secs == min_secs {
+        if sub >= min_sub {
+            let min_v: i64 = (-9223372036854775807) - 1
+            return Result::Ok(min_v + (sub - min_sub))
+        }
+        return Result::Err(err_overflow())
+    }
+    if !checked_mul_ok_i64(d.secs, US_PER_SEC) {
+        return Result::Err(err_overflow())
+    }
+    let base: i64 = d.secs * US_PER_SEC
+    if !checked_add_ok_i64(base, sub) {
+        return Result::Err(err_overflow())
+    }
+    return Result::Ok(base + sub)
+}
+
+// Converts `Duration` to floor milliseconds, returning `Err(err_overflow())` if out of `i64` range.
+pub fun duration_as_ms(d: Duration) {
+    if d.nanos < (0 as i64) || d.nanos >= NS_PER_SEC {
+        return Result::Err(err_invalid())
+    }
+    let sub: i64 = d.nanos / NS_PER_MS
+    let min_secs: i64 = -9223372036854776
+    let min_sub: i64 = 192
+    if d.secs == min_secs {
+        if sub >= min_sub {
+            let min_v: i64 = (-9223372036854775807) - 1
+            return Result::Ok(min_v + (sub - min_sub))
+        }
+        return Result::Err(err_overflow())
+    }
+    if !checked_mul_ok_i64(d.secs, MS_PER_SEC) {
+        return Result::Err(err_overflow())
+    }
+    let base: i64 = d.secs * MS_PER_SEC
+    if !checked_add_ok_i64(base, sub) {
+        return Result::Err(err_overflow())
+    }
+    return Result::Ok(base + sub)
+}
+
+// Returns the whole floor seconds component of `Duration`.
+pub fun duration_as_secs(d: Duration) {
+    return d.secs
+}
+
+pub fun duration_add(a: Duration, b: Duration) {
+    if !checked_add_ok_i64(a.secs, b.secs) {
+        return Result::Err(err_overflow())
+    }
+    let mut s: i64 = a.secs + b.secs
+    let mut n: i64 = a.nanos + b.nanos
+    if n >= NS_PER_SEC {
+        if !checked_add_ok_i64(s, 1 as i64) {
+            return Result::Err(err_overflow())
+        }
+        s = s + (1 as i64)
+        n = n - NS_PER_SEC
+    }
+    return Result::Ok(Duration { secs: s, nanos: n })
+}
+
+pub fun duration_sub(a: Duration, b: Duration) {
+    if !checked_sub_ok_i64(a.secs, b.secs) {
+        return Result::Err(err_overflow())
+    }
+    let mut s: i64 = a.secs - b.secs
+    let mut n: i64 = a.nanos - b.nanos
+    if n < (0 as i64) {
+        if !checked_sub_ok_i64(s, 1 as i64) {
+            return Result::Err(err_overflow())
+        }
+        s = s - (1 as i64)
+        n = n + NS_PER_SEC
+    }
+    return Result::Ok(Duration { secs: s, nanos: n })
+}
+
+pub fun duration_cmp(a: Duration, b: Duration) {
+    let sc: i32 = cmp_i64(a.secs, b.secs)
+    if sc != 0 {
+        return sc
+    }
+    return cmp_i64(a.nanos, b.nanos)
+}
+
+pub fun duration_is_zero(d: Duration) {
+    return d.secs == (0 as i64) && d.nanos == (0 as i64)
+}
+
+// --- Instant (Monotonic Only) ---
+
+pub struct Instant {
+    monotonic_ns: i64,
+    valid: bool,
+}
+
+pub fun instant_now() {
+    let mut ns: i64 = 0
+    let rc: i32 = rt_time_monotonic_ns(&mut ns)
+    let ok: bool = rc == 0 && ns >= (0 as i64)
+    return Instant { monotonic_ns: ns, valid: ok }
+}
+
+// Returns checked elapsed monotonic duration since `start`, or `None` if invalid or reversed.
+pub fun instant_checked_duration_since(start: Instant) {
+    let now = instant_now()
+    if !start.valid || !now.valid {
+        return Option::None
+    }
+    if now.monotonic_ns < start.monotonic_ns {
+        return Option::None
+    }
+    return Option::Some(duration_from_ns(now.monotonic_ns - start.monotonic_ns))
+}
+
+// Returns elapsed monotonic duration since `start` (clamped to zero if reversed or invalid).
+pub fun instant_duration_since(start: Instant) {
+    let now = instant_now()
+    if !start.valid || !now.valid {
+        return duration_zero()
+    }
+    if now.monotonic_ns <= start.monotonic_ns {
+        return duration_zero()
+    }
+    return duration_from_ns(now.monotonic_ns - start.monotonic_ns)
+}
+
+// Alias for elapsed monotonic duration since `start` (clamped to zero if reversed or invalid).
+pub fun instant_elapsed_since(start: Instant) {
+    return instant_duration_since(start)
+}
+
+pub fun instant_cmp(a: Instant, b: Instant) {
+    if a.valid != b.valid {
+        if a.valid {
+            return 1
+        }
+        return -1
+    }
+    return cmp_i64(a.monotonic_ns, b.monotonic_ns)
+}
+
+impl Instant {
+    pub fun now() {
+        return instant_now()
+    }
+
+    pub fun elapsed_ns(&self) {
+        let now = instant_now()
+        if !(*self).valid || !now.valid || now.monotonic_ns <= (*self).monotonic_ns {
+            return 0 as i64
+        }
+        return now.monotonic_ns - (*self).monotonic_ns
+    }
+
+    pub fun elapsed_ms(&self) {
+        return ((*self).elapsed_ns() as f64) / 1000000.0
+    }
+
+    pub fun elapsed_secs(&self) {
+        return ((*self).elapsed_ns() as f64) / 1000000000.0
+    }
+}

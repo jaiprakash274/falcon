@@ -1,0 +1,108 @@
+// core.comparison: total and partial ordering helpers for i32, i64, and f64 values.
+import core.option
+
+pub fun eq_i32(a: i32, b: i32) {
+    return a == b
+}
+
+pub fun ne_i32(a: i32, b: i32) {
+    return a != b
+}
+
+pub fun lt_i32(a: i32, b: i32) {
+    return a < b
+}
+
+pub fun le_i32(a: i32, b: i32) {
+    return a <= b
+}
+
+pub fun gt_i32(a: i32, b: i32) {
+    return a > b
+}
+
+pub fun ge_i32(a: i32, b: i32) {
+    return a >= b
+}
+
+pub fun cmp_i32(a: i32, b: i32) {
+    let mut out: i32 = 0
+    if a < b {
+        out = -1
+    } else if a > b {
+        out = 1
+    }
+    return out
+}
+
+pub fun eq_i64(a: i64, b: i64) {
+    return a == b
+}
+
+pub fun ne_i64(a: i64, b: i64) {
+    return a != b
+}
+
+pub fun lt_i64(a: i64, b: i64) {
+    return a < b
+}
+
+pub fun le_i64(a: i64, b: i64) {
+    return a <= b
+}
+
+pub fun gt_i64(a: i64, b: i64) {
+    return a > b
+}
+
+pub fun ge_i64(a: i64, b: i64) {
+    return a >= b
+}
+
+pub fun cmp_i64(a: i64, b: i64) {
+    let mut out: i32 = 0
+    if a < b {
+        out = -1
+    } else if a > b {
+        out = 1
+    }
+    return out
+}
+
+pub fun eq_f64(a: f64, b: f64) {
+    return a == b
+}
+
+pub fun ne_f64(a: f64, b: f64) {
+    return a != b
+}
+
+pub fun lt_f64(a: f64, b: f64) {
+    return a < b
+}
+
+pub fun le_f64(a: f64, b: f64) {
+    return a <= b
+}
+
+pub fun gt_f64(a: f64, b: f64) {
+    return a > b
+}
+
+pub fun ge_f64(a: f64, b: f64) {
+    return a >= b
+}
+
+// IEEE-754 partial ordering: returns OptionI32(None) if either operand is NaN.
+pub fun partial_cmp_f64(a: f64, b: f64) {
+    if a < b {
+        return option_some_i32(-1)
+    }
+    if a > b {
+        return option_some_i32(1)
+    }
+    if a == b {
+        return option_some_i32(0)
+    }
+    return option_none_i32()
+}

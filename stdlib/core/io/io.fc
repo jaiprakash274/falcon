@@ -1,0 +1,70 @@
+// core.io: unified type-aware console I/O, bounded file I/O, and stack query ABI.
+
+extern "C" {
+    fun __falcon_write_str(s: str, flags: i32)
+    fun __falcon_write_i64(val: i64, flags: i32)
+    fun __falcon_write_bool(val: bool, flags: i32)
+    fun __falcon_write_f64(val: f64, flags: i32)
+    fun __falcon_panic_msg(msg: str)
+    fun read_line() -> str
+    fun file_write(path: str, data: str) -> i32
+    fun file_read(path: str) -> str
+    fun rt_stack_remaining() -> i64
+    fun rt_stack_used() -> i64
+    fun rt_stack_segment_count() -> i64
+    fun rt_stack_limit() -> i64
+    fun rt_stack_set_limit(limit: i64) -> i32
+    fun rt_stack_committed() -> i64
+    fun rt_vm_reserved_bytes() -> i64
+    fun rt_vm_committed_bytes() -> i64
+    fun rt_vm_active_segments() -> i64
+    fun rt_heap_alloc_count() -> i64
+    fun rt_stack_checkpoint() -> i64
+    fun rt_stack_restore(cp: i64)
+}
+
+pub trait Display {
+    fun display_write(self, flags: i32)
+}
+
+impl Display for str {
+    fun display_write(self, flags: i32) {
+        __falcon_write_str(self, flags)
+    }
+}
+
+impl Display for i32 {
+    fun display_write(self, flags: i32) {
+        __falcon_write_i64(self as i64, flags)
+    }
+}
+
+impl Display for i64 {
+    fun display_write(self, flags: i32) {
+        __falcon_write_i64(self, flags)
+    }
+}
+
+impl Display for bool {
+    fun display_write(self, flags: i32) {
+        __falcon_write_bool(self, flags)
+    }
+}
+
+impl Display for f64 {
+    fun display_write(self, flags: i32) {
+        __falcon_write_f64(self, flags)
+    }
+}
+
+pub fun print<T: Display>(value: T) {
+    value.display_write(0)
+}
+
+pub fun println<T: Display>(value: T) {
+    value.display_write(1)
+}
+
+pub fun eprintln<T: Display>(value: T) {
+    value.display_write(3)
+}

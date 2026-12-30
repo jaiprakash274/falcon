@@ -1,0 +1,141 @@
+// core.assert: assertion library with typed expected/actual diagnostics and `core.test` integration.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+import core.io
+import core.string
+import core.strconv
+import core.array
+import core.option
+import core.result
+import core.math
+import core.algo
+
+extern "C" {
+    fun rt_test_record_failure(cat: &str, msg: &str) -> i32
+}
+
+pub fun assert_fail_with(cat: &str, msg: &str) {
+    if rt_test_record_failure(cat, msg) == 0 {
+        __falcon_panic_msg(str_slice(msg, 0, str_len(msg)))
+    }
+}
+
+fun fail_pair(cat: &str, prefix: &str, expected: &str, actual: &str) {
+    let mut sb = sb_new()
+    sb_push_str(&mut sb, prefix)
+    sb_push_str(&mut sb, &": expected=")
+    sb_push_str(&mut sb, expected)
+    sb_push_str(&mut sb, &" actual=")
+    sb_push_str(&mut sb, actual)
+    let msg = sb_build(&sb)
+    assert_fail_with(cat, &msg)
+}
+
+fun fail_unexp(cat: &str, prefix: &str, unexpected: &str) {
+    let msg = str_concat(prefix, unexpected)
+    assert_fail_with(cat, &msg)
+}
+
+pub fun assert_cond(cond: bool) { if !cond { assert_fail_with(&"assert", &"assertion failed") } }
+pub fun assert_true(cond: bool) { if !cond { assert_fail_with(&"assert_true", &"expected true, got false") } }
+pub fun assert_false(cond: bool) { if cond { assert_fail_with(&"assert_false", &"expected false, got true") } }
+pub fun assert_msg(cond: bool, msg: str) { if !cond { assert_fail_with(&"assert_msg", &msg) } }
+
+// --- Generic Eq / Ord Assertions ---
+
+pub fun assert_eq<T: Eq>(actual: T, expected: T) { if !actual.eq(expected) { assert_fail_with(&"assert_eq", &"values are not equal") } }
+pub fun assert_ne<T: Eq>(actual: T, unexpected: T) { if actual.eq(unexpected) { assert_fail_with(&"assert_ne", &"values are unexpectedly equal") } }
+pub fun assert_lt<T: Ord>(actual: T, bound: T) { if actual.cmp(bound) >= 0 { assert_fail_with(&"assert_lt", &"expected actual < bound") } }
+pub fun assert_le<T: Ord>(actual: T, bound: T) { if actual.cmp(bound) > 0 { assert_fail_with(&"assert_le", &"expected actual <= bound") } }
+pub fun assert_gt<T: Ord>(actual: T, bound: T) { if actual.cmp(bound) <= 0 { assert_fail_with(&"assert_gt", &"expected actual > bound") } }
+pub fun assert_ge<T: Ord>(actual: T, bound: T) { if actual.cmp(bound) < 0 { assert_fail_with(&"assert_ge", &"expected actual >= bound") } }
+pub fun assert_in_range<T: Ord>(val: T, lo: T, hi: T) {
+    if val.cmp(lo) < 0 || val.cmp(hi) > 0 { assert_fail_with(&"assert_in_range", &"value outside inclusive range [lo, hi]") }
+}
+
+// --- Typed Scalar Assertions (formatted only on failure) ---
+
+pub fun assert_eq_i32(actual: i32, expected: i32) { if actual != expected { let es = i32_to_string(expected); let as_ = i32_to_string(actual); fail_pair(&"assert_eq", &"assert_eq_i32 failed", &es, &as_) } }
+pub fun assert_ne_i32(actual: i32, unexpected: i32) { if actual == unexpected { let us = i32_to_string(unexpected); fail_unexp(&"assert_ne", &"assert_ne_i32 failed: unexpected=", &us) } }
+pub fun assert_eq_i64(actual: i64, expected: i64) { if actual != expected { let es = i64_to_string(expected); let as_ = i64_to_string(actual); fail_pair(&"assert_eq", &"assert_eq_i64 failed", &es, &as_) } }
+pub fun assert_ne_i64(actual: i64, unexpected: i64) { if actual == unexpected { let us = i64_to_string(unexpected); fail_unexp(&"assert_ne", &"assert_ne_i64 failed: unexpected=", &us) } }
+pub fun assert_eq_u64(actual: u64, expected: u64) { if actual != expected { let es = u64_to_string(expected); let as_ = u64_to_string(actual); fail_pair(&"assert_eq", &"assert_eq_u64 failed", &es, &as_) } }
+pub fun assert_ne_u64(actual: u64, unexpected: u64) { if actual == unexpected { let us = u64_to_string(unexpected); fail_unexp(&"assert_ne", &"assert_ne_u64 failed: unexpected=", &us) } }
+pub fun assert_lt_i64(actual: i64, bound: i64) { if actual >= bound { let bs = i64_to_string(bound); let as_ = i64_to_string(actual); fail_pair(&"assert_lt", &"assert_lt_i64 failed", &bs, &as_) } }
+pub fun assert_le_i64(actual: i64, bound: i64) { if actual > bound { let bs = i64_to_string(bound); let as_ = i64_to_string(actual); fail_pair(&"assert_le", &"assert_le_i64 failed", &bs, &as_) } }
+pub fun assert_gt_i64(actual: i64, bound: i64) { if actual <= bound { let bs = i64_to_string(bound); let as_ = i64_to_string(actual); fail_pair(&"assert_gt", &"assert_gt_i64 failed", &bs, &as_) } }
+pub fun assert_ge_i64(actual: i64, bound: i64) { if actual < bound { let bs = i64_to_string(bound); let as_ = i64_to_string(actual); fail_pair(&"assert_ge", &"assert_ge_i64 failed", &bs, &as_) } }
+pub fun assert_eq_bool(actual: bool, expected: bool) { if actual != expected { let es = bool_to_string(expected); let as_ = bool_to_string(actual); fail_pair(&"assert_eq", &"assert_eq_bool failed", &es, &as_) } }
+
+pub fun assert_in_range_i64(val: i64, lo: i64, hi: i64) {
+    if val < lo || val > hi {
+        let mut sb = sb_new()
+        sb_push_str(&mut sb, &"assert_in_range_i64 failed: actual=")
+        sb_push_i64(&mut sb, val)
+        sb_push_str(&mut sb, &" expected=[")
+        sb_push_i64(&mut sb, lo)
+        sb_push_str(&mut sb, &", ")
+        sb_push_i64(&mut sb, hi)
+        sb_push_byte(&mut sb, 93 as u8)
+        let msg = sb_build(&sb)
+        assert_fail_with(&"assert_in_range", &msg)
+    }
+}
+
+// --- Floating-Point Assertions (explicit NaN / Infinity handling) ---
+
+pub fun assert_eq_f64(actual: f64, expected: f64) {
+    if math_is_nan(actual) || math_is_nan(expected) { assert_fail_with(&"assert_eq_f64", &"f64 equality failed: NaN operand"); return }
+    if actual != expected { let es = f64_to_string(expected); let as_ = f64_to_string(actual); fail_pair(&"assert_eq_f64", &"assert_eq_f64 failed", &es, &as_) }
+}
+
+pub fun assert_ne_f64(actual: f64, unexpected: f64) {
+    if math_is_nan(actual) || math_is_nan(unexpected) { return }
+    if actual == unexpected { let us = f64_to_string(unexpected); fail_unexp(&"assert_ne_f64", &"assert_ne_f64 failed: unexpected=", &us) }
+}
+
+pub fun assert_approx_eq(actual: f64, expected: f64, tolerance: f64) {
+    if math_is_nan(tolerance) || tolerance < 0.0 { assert_fail_with(&"assert_approx_eq", &"invalid tolerance (must be non-negative and not NaN)"); return }
+    if math_is_nan(actual) || math_is_nan(expected) { assert_fail_with(&"assert_approx_eq", &"approximate comparison failed: NaN operand"); return }
+    if math_is_inf(actual) || math_is_inf(expected) {
+        if actual != expected { assert_fail_with(&"assert_approx_eq", &"approximate comparison failed: infinity mismatch") }
+        return
+    }
+    if !(math_abs_f64(actual - expected) <= tolerance) {
+        let es = f64_to_string(expected)
+        let as_ = f64_to_string(actual)
+        let ts = f64_to_string(tolerance)
+        let mut sb = sb_new()
+        sb_push_str(&mut sb, &"assert_approx_eq failed: expected=")
+        sb_push_str(&mut sb, &es)
+        sb_push_str(&mut sb, &" actual=")
+        sb_push_str(&mut sb, &as_)
+        sb_push_str(&mut sb, &" tol=")
+        sb_push_str(&mut sb, &ts)
+        let msg = sb_build(&sb)
+        assert_fail_with(&"assert_approx_eq", &msg)
+    }
+}
+
+pub fun assert_approx_eq_f64(actual: f64, expected: f64, eps: f64) { assert_approx_eq(actual, expected, eps) }
+
+pub fun assert_in_range_f64(val: f64, lo: f64, hi: f64) {
+    if math_is_nan(val) || math_is_nan(lo) || math_is_nan(hi) { assert_fail_with(&"assert_in_range_f64", &"range check failed: NaN operand"); return }
+    if !(val >= lo && val <= hi) { assert_fail_with(&"assert_in_range_f64", &"value outside inclusive range [lo, hi]") }
+}
+
+// --- String / Option / Result / Collection Assertions ---
+
+pub fun assert_eq_str(actual: &str, expected: &str) { if !str_eq(actual, expected) { fail_pair(&"assert_eq_str", &"assert_eq_str failed", expected, actual) } }
+pub fun assert_ne_str(actual: &str, unexpected: &str) { if str_eq(actual, unexpected) { fail_unexp(&"assert_ne_str", &"assert_ne_str failed: unexpected=", unexpected) } }
+pub fun assert_contains(haystack: &str, needle: &str) { if !str_contains(haystack, needle) { fail_pair(&"assert_contains", &"assert_contains failed", needle, haystack) } }
+pub fun assert_contains_elem<T: Eq>(arr: &DynArr<T>, target: T) {
+    if !algo_contains<T>(arr, target) { assert_fail_with(&"assert_contains_elem", &"collection does not contain expected element") }
+}
+pub fun assert_empty<T>(arr: &DynArr<T>) { if dyn_len<T>(arr) != 0 { let ls = i64_to_string(dyn_len<T>(arr)); fail_pair(&"assert_empty", &"assert_empty failed", &"0", &ls) } }
+pub fun assert_not_empty<T>(arr: &DynArr<T>) { if dyn_len<T>(arr) == 0 { assert_fail_with(&"assert_not_empty", &"expected non-empty collection, got len=0") } }
+pub fun assert_empty_str(s: &str) { if str_len(s) != 0 { let ls = i64_to_string(str_len(s)); fail_pair(&"assert_empty_str", &"assert_empty_str failed", &"0", &ls) } }
+pub fun assert_not_empty_str(s: &str) { if str_len(s) == 0 { assert_fail_with(&"assert_not_empty_str", &"expected non-empty string, got len=0") } }
+pub fun assert_some<T>(opt: &Option<T>) { if !(match *opt { Option::Some(_) => true, Option::None => false }) { assert_fail_with(&"assert_some", &"expected Option::Some, got Option::None") } }
+pub fun assert_none<T>(opt: &Option<T>) { if !(match *opt { Option::Some(_) => false, Option::None => true }) { assert_fail_with(&"assert_none", &"expected Option::None, got Option::Some") } }
+pub fun assert_ok<T, E>(res: &Result<T, E>) { if !(match *res { Result::Ok(_) => true, Result::Err(_) => false }) { assert_fail_with(&"assert_ok", &"expected Result::Ok, got Result::Err") } }
+pub fun assert_err<T, E>(res: &Result<T, E>) { if !(match *res { Result::Ok(_) => false, Result::Err(_) => true }) { assert_fail_with(&"assert_err", &"expected Result::Err, got Result::Ok") } }

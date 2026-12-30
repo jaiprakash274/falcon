@@ -1,0 +1,17 @@
+# Ignore all build outputs except final SDK distribution artifacts
+/target/*
+!/target/dist/
+
+# Private / internal compiler files (do not publish)
+/compiler/
+/bootstrap/
+/packaging/
+/Cargo.toml
+/Cargo.lock
+/rust-toolchain.toml
+/test.doc
+
+# OS / debug artifacts
+*.pdb
+.DS_Store
+Thumbs.db

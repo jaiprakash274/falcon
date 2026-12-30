@@ -1,0 +1,104 @@
+// core.error: consistent stack-backed error codes, messages, and Result types.
+
+pub struct FalconError {
+    code: i32,
+    message: str,
+}
+
+pub struct ResultI64 {
+    is_ok: bool,
+    value: i64,
+    err_code: i32,
+}
+
+pub struct ResultStr {
+    is_ok: bool,
+    value: str,
+    err_code: i32,
+}
+
+pub fun err_ok() { return 0 }
+pub fun err_invalid() { return 1 }
+pub fun err_not_found() { return 2 }
+pub fun err_io() { return 3 }
+pub fun err_overflow() { return 4 }
+pub fun err_empty() { return 5 }
+pub fun err_bounds() { return 6 }
+pub fun err_permission() { return 7 }
+pub fun err_full() { return 8 }
+
+pub fun err_from_rt(code: i32) {
+    if code == 0 { return 0 }
+    if code == -1 { return 1 }
+    if code == -2 { return 8 }
+    if code == -3 { return 5 }
+    if code == -4 { return 3 }
+    if code == -5 { return 4 }
+    if code == -6 { return 2 }
+    if code == -7 { return 3 }
+    if code == -8 { return 8 }
+    return 1
+}
+
+pub fun err_code_name(code: i32) {
+    if code == 0 { return "ok" }
+    if code == 1 { return "invalid_argument" }
+    if code == 2 { return "not_found" }
+    if code == 3 { return "io_error" }
+    if code == 4 { return "overflow" }
+    if code == 5 { return "empty" }
+    if code == 6 { return "out_of_bounds" }
+    if code == 7 { return "permission_denied" }
+    if code == 8 { return "capacity_full" }
+    return "unknown_error"
+}
+
+pub fun err_new(code: i32, message: str) {
+    return FalconError { code: code, message: message }
+}
+
+pub fun err_none() {
+    return FalconError { code: 0, message: "" }
+}
+
+pub fun err_is_err(e: &FalconError) {
+    return (*e).code != 0
+}
+
+pub fun res_i64_ok(value: i64) {
+    return ResultI64 { is_ok: true, value: value, err_code: 0 }
+}
+
+pub fun res_i64_err(code: i32) {
+    return ResultI64 { is_ok: false, value: 0, err_code: code }
+}
+
+pub fun res_i64_is_ok(r: &ResultI64) {
+    return (*r).is_ok
+}
+
+pub fun res_i64_unwrap_or(r: ResultI64, fallback: i64) {
+    if r.is_ok {
+        return r.value
+    }
+    return fallback
+}
+
+pub fun res_str_ok(value: str) {
+    return ResultStr { is_ok: true, value: value, err_code: 0 }
+}
+
+pub fun res_str_err(code: i32) {
+    return ResultStr { is_ok: false, value: "", err_code: code }
+}
+
+pub fun res_str_is_ok(r: &ResultStr) {
+    return (*r).is_ok
+}
+
+pub fun res_str_unwrap_or(r: ResultStr, fallback: str) {
+    if r.is_ok {
+        return r.value
+    }
+    return fallback
+}

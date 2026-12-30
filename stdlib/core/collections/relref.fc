@@ -1,0 +1,240 @@
+// core.relref: compact position-independent relative references (1, 2, and 4 bytes)
+// and a stack-backed generic arena (no GC, no general-purpose heap, no RC).
+//
+// Encoding: `raw == 0` is reserved as the null sentinel; valid element indices map to
+// `raw = index + 1`. Structures linked via `RelRef8`/`RelRef16`/`RelRef32` use 1/2/4-byte
+// offsets instead of 8-byte absolute pointers, improving cache locality and enabling
+// position-independent serialization without pointer fixups.
+
+import core.array
+import core.option
+import core.result
+
+pub enum RelRefError {
+    NullRef,
+    Overflow,
+    OutOfBounds,
+    InvalidSpan,
+}
+
+// --- 1-byte compact offset reference (max index 254; 8x smaller than 64-bit ptr) ---
+
+pub struct RelRef8 {
+    raw: u8,
+}
+
+pub fun rel_ref8_none() {
+    return RelRef8 { raw: 0 as u8 }
+}
+
+pub fun rel_ref8_is_none(r: RelRef8) {
+    return r.raw == (0 as u8)
+}
+
+pub fun rel_ref8_raw(r: RelRef8) {
+    return r.raw
+}
+
+pub fun rel_ref8_from_index(idx: i64) {
+    if idx < (0 as i64) || idx > (254 as i64) {
+        return Result::Err(RelRefError::Overflow)
+    }
+    return Result::Ok(RelRef8 { raw: (idx + (1 as i64)) as u8 })
+}
+
+pub fun rel_ref8_index(r: RelRef8) {
+    if r.raw == (0 as u8) {
+        return Result::Err(RelRefError::NullRef)
+    }
+    return Result::Ok((r.raw as i64) - (1 as i64))
+}
+
+// --- 2-byte compact offset reference (max index 65534; 4x smaller than 64-bit ptr) ---
+
+pub struct RelRef16 {
+    raw: u16,
+}
+
+pub fun rel_ref16_none() {
+    return RelRef16 { raw: 0 as u16 }
+}
+
+pub fun rel_ref16_is_none(r: RelRef16) {
+    return r.raw == (0 as u16)
+}
+
+pub fun rel_ref16_raw(r: RelRef16) {
+    return r.raw
+}
+
+pub fun rel_ref16_from_index(idx: i64) {
+    if idx < (0 as i64) || idx > (65534 as i64) {
+        return Result::Err(RelRefError::Overflow)
+    }
+    return Result::Ok(RelRef16 { raw: (idx + (1 as i64)) as u16 })
+}
+
+pub fun rel_ref16_index(r: RelRef16) {
+    if r.raw == (0 as u16) {
+        return Result::Err(RelRefError::NullRef)
+    }
+    return Result::Ok((r.raw as i64) - (1 as i64))
+}
+
+// --- 4-byte compact offset reference (max index 4294967294; 2x smaller than 64-bit ptr) ---
+
+pub struct RelRef32 {
+    raw: u32,
+}
+
+pub fun rel_ref32_none() {
+    return RelRef32 { raw: 0 as u32 }
+}
+
+pub fun rel_ref32_is_none(r: RelRef32) {
+    return r.raw == (0 as u32)
+}
+
+pub fun rel_ref32_raw(r: RelRef32) {
+    return r.raw
+}
+
+pub fun rel_ref32_from_index(idx: i64) {
+    let max_idx: i64 = 4294967294
+    if idx < (0 as i64) || idx > max_idx {
+        return Result::Err(RelRefError::Overflow)
+    }
+    return Result::Ok(RelRef32 { raw: (idx + (1 as i64)) as u32 })
+}
+
+pub fun rel_ref32_index(r: RelRef32) {
+    if r.raw == (0 as u32) {
+        return Result::Err(RelRefError::NullRef)
+    }
+    return Result::Ok((r.raw as i64) - (1 as i64))
+}
+
+// --- 8-byte compact slice descriptor (2x smaller than 16-byte ptr+len slice) ---
+
+pub struct RelSpan32 {
+    start: u32,
+    len: u32,
+}
+
+pub fun rel_span32_new(start: i64, len: i64) {
+    let u32_max: i64 = 4294967295
+    if start < (0 as i64) || len < (0 as i64) || start > u32_max || len > u32_max {
+        return Result::Err(RelRefError::InvalidSpan)
+    }
+    if (start + len) > u32_max {
+        return Result::Err(RelRefError::Overflow)
+    }
+    return Result::Ok(RelSpan32 {
+        start: start as u32,
+        len: len as u32,
+    })
+}
+
+pub fun rel_span32_is_empty(sp: RelSpan32) {
+    return sp.len == (0 as u32)
+}
+
+pub fun rel_span32_end(sp: RelSpan32) {
+    return (sp.start as i64) + (sp.len as i64)
+}
+
+pub fun rel_span32_in_bounds(sp: RelSpan32, arena_len: i64) {
+    let s = sp.start as i64
+    let e = s + (sp.len as i64)
+    return arena_len >= (0 as i64) && s <= e && e <= arena_len
+}
+
+// --- Generic pointer-stable stack-backed arena indexed by compact relative offsets ---
+
+pub struct RelArena<T> {
+    items: DynArr<T>,
+}
+
+pub fun rel_arena_new<T>() {
+    return RelArena<T> { items: dyn_empty<T>() }
+}
+
+pub fun rel_arena_len<T>(a: &RelArena<T>) {
+    return dyn_len<T>(&(*a).items)
+}
+
+pub fun rel_arena_is_empty<T>(a: &RelArena<T>) {
+    return dyn_len<T>(&(*a).items) == (0 as i64)
+}
+
+pub fun rel_arena_push<T>(a: RelArena<T>, val: T) {
+    return RelArena<T> { items: dyn_push<T>(a.items, val) }
+}
+
+pub fun rel_arena_last_ref8<T>(a: &RelArena<T>) {
+    let n = dyn_len<T>(&(*a).items)
+    if n <= (0 as i64) {
+        return Result::Err(RelRefError::OutOfBounds)
+    }
+    return rel_ref8_from_index(n - (1 as i64))
+}
+
+pub fun rel_arena_last_ref16<T>(a: &RelArena<T>) {
+    let n = dyn_len<T>(&(*a).items)
+    if n <= (0 as i64) {
+        return Result::Err(RelRefError::OutOfBounds)
+    }
+    return rel_ref16_from_index(n - (1 as i64))
+}
+
+pub fun rel_arena_last_ref32<T>(a: &RelArena<T>) {
+    let n = dyn_len<T>(&(*a).items)
+    if n <= (0 as i64) {
+        return Result::Err(RelRefError::OutOfBounds)
+    }
+    return rel_ref32_from_index(n - (1 as i64))
+}
+
+pub fun rel_arena_get8<T>(a: &RelArena<T>, r: RelRef8) {
+    if r.raw == (0 as u8) {
+        return Option::None
+    }
+    let idx = (r.raw as i64) - (1 as i64)
+    if idx < (0 as i64) || idx >= dyn_len<T>(&(*a).items) {
+        return Option::None
+    }
+    return Option::Some(dyn_get<T>(&(*a).items, idx))
+}
+
+pub fun rel_arena_get16<T>(a: &RelArena<T>, r: RelRef16) {
+    if r.raw == (0 as u16) {
+        return Option::None
+    }
+    let idx = (r.raw as i64) - (1 as i64)
+    if idx < (0 as i64) || idx >= dyn_len<T>(&(*a).items) {
+        return Option::None
+    }
+    return Option::Some(dyn_get<T>(&(*a).items, idx))
+}
+
+pub fun rel_arena_get32<T>(a: &RelArena<T>, r: RelRef32) {
+    if r.raw == (0 as u32) {
+        return Option::None
+    }
+    let idx = (r.raw as i64) - (1 as i64)
+    if idx < (0 as i64) || idx >= dyn_len<T>(&(*a).items) {
+        return Option::None
+    }
+    return Option::Some(dyn_get<T>(&(*a).items, idx))
+}
+
+pub fun rel_arena_set32<T>(a: RelArena<T>, r: RelRef32, val: T) {
+    if r.raw == (0 as u32) {
+        return a
+    }
+    let idx = (r.raw as i64) - (1 as i64)
+    if idx < (0 as i64) || idx >= dyn_len<T>(&a.items) {
+        return a
+    }
+    return RelArena<T> { items: dyn_set<T>(a.items, idx, val) }
+}

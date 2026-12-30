@@ -1,0 +1,3 @@
+9991386b64803acfcb3c2fb90b8bd3fa2d4acd7338cf67d3a5cba4c00fd62987  falcon-0.1.0-x86_64-windows-portable.zip
+6129d7bea199eba9654af007eadc335ae38f68b90bf9cbe1826a641f0683c18a  falcon-0.1.0-x86_64-windows-setup.exe
+ec1388bde95f32bf02b1739a635b7780c21176854e31c2ef130abf571f2222aa  falcon-lang-0.1.0.vsix

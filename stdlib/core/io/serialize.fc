@@ -1,0 +1,839 @@
+// core.serialize: zero-GC, zero-heap, static-dispatch binary serialization and deserialization
+// with a lightweight versioned framing header.
+//
+// Design note:
+// - `Serialize` uses instance static dispatch (`value.serialize(&mut buf)`).
+// - `Deserialize` defines `type Output` and `fun deserialize(&mut ByteBuffer) -> Result<Self::Output, SerializeError>`
+//   for concrete types (`u8`..`i64`, `bool`, `f32`, `f64`, `Char`, `str`, user structs).
+// - Because Falcon's MIR lowering does not yet support qualified calls on abstract generic type
+//   parameters (`T::deserialize(buf)` yields `E1401`) and Falcon's strict escape verifier forbids
+//   passing `&mut local` to indirect function pointers (`E1808`), generic composite deserializers
+//   (`deserialize_dyn_arr`, `deserialize_option`, `deserialize_result`, `deserialize_versioned`)
+//   accept value-passing decoders `fun(ByteBuffer) -> DecodeStep<T>`.
+// - Format rules (default little-endian):
+//   - Integers (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`): fixed-width LE.
+//   - `bool`: 1 byte (`0` = false, `1` = true; any other byte rejected).
+//   - `f32`, `f64`: fixed-width IEEE-754 bit patterns in LE (preserves -0.0, subnormals, NaN/Inf).
+//   - `Char`: `u32` LE validated with `char_is_valid` (rejects surrogates and > U+10FFFF).
+//   - `str`: `u32` LE byte-length prefix (<= `SERIALIZE_MAX_STRING_BYTES`) + RFC 3629 UTF-8 bytes
+//     (supports empty strings and embedded `\0`).
+//   - `DynArr<T>`: `u32` LE element count (<= `SERIALIZE_MAX_COLLECTION_LEN` and <= remaining bytes).
+//   - `Option<T>`: `u8` tag (`0` = None, `1` = Some(v)).
+//   - `Result<T, E>`: `u8` tag (`0` = Ok(v), `1` = Err(e)).
+//   - Versioned header (12 bytes fixed):
+//       [0..4] magic `"FLCN"` (`0x46, 0x4C, 0x43, 0x4E`)
+//       [4..6] version `u16` LE (`SERIALIZE_FORMAT_VERSION = 1`)
+//       [6]    byte order `u8` (`0` = little-endian; other values rejected)
+//       [7]    reserved `u8` (`0`; non-zero rejected)
+//       [8..12] payload length `u32` LE (validated against `max_payload` and remaining bytes)
+import core.array
+import core.bytes
+import core.buffer
+import core.char
+import core.string
+import core.option
+import core.result
+import core.error
+
+pub const SERIALIZE_FORMAT_VERSION: u16 = 1
+pub const SERIALIZE_BYTE_ORDER_LE: u8 = 0
+pub const SERIALIZE_MAX_STRING_BYTES: i64 = 1048576     // 1 MiB
+pub const SERIALIZE_MAX_COLLECTION_LEN: i64 = 65536     // 65,536 elements
+pub const SERIALIZE_MAX_PAYLOAD_BYTES: i64 = 16777216   // 16 MiB
+pub const SERIALIZE_HEADER_BYTES: i64 = 12
+
+pub enum SerializeErrorKind {
+    BufferOverflow,
+    InsufficientData,
+    InvalidPosition,
+    InvalidUtf8,
+    InvalidValue,
+    UnsupportedVersion,
+    InvalidMagic,
+    InvalidByteOrder,
+    LengthOverflow,
+    SizeLimitExceeded,
+}
+
+pub struct SerializeError {
+    kind: SerializeErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun ser_err_from_buffer(e: BufferError) {
+    return match e.kind {
+        BufferErrorKind::BufferOverflow => SerializeError { kind: SerializeErrorKind::BufferOverflow, code: err_full(), message: e.message },
+        BufferErrorKind::InsufficientData => SerializeError { kind: SerializeErrorKind::InsufficientData, code: err_empty(), message: e.message },
+        BufferErrorKind::InvalidPosition => SerializeError { kind: SerializeErrorKind::InvalidPosition, code: err_bounds(), message: e.message },
+        BufferErrorKind::LengthOverflow => SerializeError { kind: SerializeErrorKind::LengthOverflow, code: err_overflow(), message: e.message },
+        BufferErrorKind::InvalidCapacity => SerializeError { kind: SerializeErrorKind::SizeLimitExceeded, code: err_full(), message: e.message },
+    }
+}
+
+pub fun ser_err_invalid(msg: str) {
+    return SerializeError { kind: SerializeErrorKind::InvalidValue, code: err_invalid(), message: msg }
+}
+
+pub fun ser_err_utf8(msg: str) {
+    return SerializeError { kind: SerializeErrorKind::InvalidUtf8, code: err_invalid(), message: msg }
+}
+
+pub fun ser_err_magic() {
+    return SerializeError { kind: SerializeErrorKind::InvalidMagic, code: err_invalid(), message: "invalid versioned serialization magic bytes" }
+}
+
+pub fun ser_err_version() {
+    return SerializeError { kind: SerializeErrorKind::UnsupportedVersion, code: err_invalid(), message: "unsupported serialization format version" }
+}
+
+pub fun ser_err_byte_order() {
+    return SerializeError { kind: SerializeErrorKind::InvalidByteOrder, code: err_invalid(), message: "unsupported serialization byte order" }
+}
+
+pub fun ser_err_limit(msg: str) {
+    return SerializeError { kind: SerializeErrorKind::SizeLimitExceeded, code: err_full(), message: msg }
+}
+
+pub fun ser_err_overflow(msg: str) {
+    return SerializeError { kind: SerializeErrorKind::LengthOverflow, code: err_overflow(), message: msg }
+}
+
+fun ok_ser() {
+    let r: Result<bool, SerializeError> = Result::Ok(true);
+    return r
+}
+
+fun err_ser(e: SerializeError) {
+    let r: Result<bool, SerializeError> = Result::Err(e);
+    return r
+}
+
+fun map_buf_res(r: Result<bool, BufferError>) {
+    return match r {
+        Result::Ok(_) => ok_ser(),
+        Result::Err(e) => err_ser(ser_err_from_buffer(e)),
+    }
+}
+
+// --- Static-Dispatch Serialization Traits ---
+
+pub trait Serialize {
+    fun serialize(&self, buffer: &mut ByteBuffer) -> Result<bool, SerializeError>
+}
+
+pub trait Deserialize {
+    type Output
+    fun deserialize(buffer: &mut ByteBuffer) -> Result<Self::Output, SerializeError>
+}
+
+// --- Free Primitive Encode / Decode Functions (default little-endian) ---
+
+pub fun serialize_u8(v: u8, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u8(buffer, v)) }
+pub fun serialize_i8(v: i8, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u8(buffer, v as u8)) }
+pub fun serialize_u16(v: u16, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u16_le(buffer, v)) }
+pub fun serialize_i16(v: i16, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_i16_le(buffer, v)) }
+pub fun serialize_u32(v: u32, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u32_le(buffer, v)) }
+pub fun serialize_i32(v: i32, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_i32_le(buffer, v)) }
+pub fun serialize_u64(v: u64, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u64_le(buffer, v)) }
+pub fun serialize_i64(v: i64, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_i64_le(buffer, v)) }
+pub fun serialize_bool(v: bool, buffer: &mut ByteBuffer) {
+    let b: u8 = if v { 1 as u8 } else { 0 as u8 };
+    return map_buf_res(buffer_write_u8(buffer, b))
+}
+pub fun serialize_f32(v: f32, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u32_le(buffer, f32_to_bits(v))) }
+pub fun serialize_f64(v: f64, buffer: &mut ByteBuffer) { return map_buf_res(buffer_write_u64_le(buffer, f64_to_bits(v))) }
+pub fun serialize_char(ch: Char, buffer: &mut ByteBuffer) {
+    if !char_is_valid(ch.value) {
+        return err_ser(ser_err_invalid("invalid Unicode scalar value in Char"))
+    }
+    return map_buf_res(buffer_write_u32_le(buffer, ch.value))
+}
+
+pub fun deserialize_u8(buffer: &mut ByteBuffer) {
+    return match buffer_read_u8(buffer) {
+        Result::Ok(v) => { let ok: Result<u8, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<u8, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_i8(buffer: &mut ByteBuffer) {
+    return match buffer_read_u8(buffer) {
+        Result::Ok(v) => { let ok: Result<i8, SerializeError> = Result::Ok(v as i8); ok },
+        Result::Err(e) => { let er: Result<i8, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_u16(buffer: &mut ByteBuffer) {
+    return match buffer_read_u16_le(buffer) {
+        Result::Ok(v) => { let ok: Result<u16, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<u16, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_i16(buffer: &mut ByteBuffer) {
+    return match buffer_read_i16_le(buffer) {
+        Result::Ok(v) => { let ok: Result<i16, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<i16, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_u32(buffer: &mut ByteBuffer) {
+    return match buffer_read_u32_le(buffer) {
+        Result::Ok(v) => { let ok: Result<u32, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<u32, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_i32(buffer: &mut ByteBuffer) {
+    return match buffer_read_i32_le(buffer) {
+        Result::Ok(v) => { let ok: Result<i32, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<i32, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_u64(buffer: &mut ByteBuffer) {
+    return match buffer_read_u64_le(buffer) {
+        Result::Ok(v) => { let ok: Result<u64, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<u64, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_i64(buffer: &mut ByteBuffer) {
+    return match buffer_read_i64_le(buffer) {
+        Result::Ok(v) => { let ok: Result<i64, SerializeError> = Result::Ok(v); ok },
+        Result::Err(e) => { let er: Result<i64, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_bool(buffer: &mut ByteBuffer) {
+    let mut b = *buffer;
+    return match buffer_read_u8(&mut b) {
+        Result::Err(e) => { let er: Result<bool, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+        Result::Ok(v) => {
+            if v == (0 as u8) { *buffer = b; let ok: Result<bool, SerializeError> = Result::Ok(false); ok }
+            else if v == (1 as u8) { *buffer = b; let ok: Result<bool, SerializeError> = Result::Ok(true); ok }
+            else { let er: Result<bool, SerializeError> = Result::Err(ser_err_invalid("invalid bool tag (expected 0 or 1)")); er }
+        },
+    }
+}
+
+pub fun deserialize_f32(buffer: &mut ByteBuffer) {
+    return match buffer_read_u32_le(buffer) {
+        Result::Ok(bits) => { let ok: Result<f32, SerializeError> = Result::Ok(f32_from_bits(bits)); ok },
+        Result::Err(e) => { let er: Result<f32, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_f64(buffer: &mut ByteBuffer) {
+    return match buffer_read_u64_le(buffer) {
+        Result::Ok(bits) => { let ok: Result<f64, SerializeError> = Result::Ok(f64_from_bits(bits)); ok },
+        Result::Err(e) => { let er: Result<f64, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+    }
+}
+
+pub fun deserialize_char(buffer: &mut ByteBuffer) {
+    let mut b = *buffer;
+    return match buffer_read_u32_le(&mut b) {
+        Result::Err(e) => { let er: Result<Char, SerializeError> = Result::Err(ser_err_from_buffer(e)); er },
+        Result::Ok(cp) => {
+            if !char_is_valid(cp) {
+                let er: Result<Char, SerializeError> = Result::Err(ser_err_invalid("deserialized Char is not a valid Unicode scalar"));
+                er
+            } else {
+                *buffer = b
+                let ok: Result<Char, SerializeError> = Result::Ok(Char { value: cp });
+                ok
+            }
+        },
+    }
+}
+
+// --- Strings (`u32` LE byte-length prefix + UTF-8 bytes, preserves embedded `\0`) ---
+
+pub fun serialize_str(s: &str, buffer: &mut ByteBuffer) {
+    let n = str_len(s);
+    if n < (0 as i64) || n > SERIALIZE_MAX_STRING_BYTES {
+        return err_ser(ser_err_limit("string exceeds SERIALIZE_MAX_STRING_BYTES"))
+    }
+    let mut b = *buffer;
+    let start_len = b.length;
+    let start_pos = b.position;
+    match buffer_write_u32_le(&mut b, n as u32) {
+        Result::Err(e) => { return err_ser(ser_err_from_buffer(e)) },
+        Result::Ok(_) => {},
+    }
+    return match buffer_write_str(&mut b, s) {
+        Result::Ok(_) => {
+            *buffer = b
+            ok_ser()
+        },
+        Result::Err(e) => {
+            let _t = buffer_truncate(&mut b, start_len);
+            let _s = buffer_seek(&mut b, start_pos);
+            *buffer = b
+            err_ser(ser_err_from_buffer(e))
+        },
+    }
+}
+
+pub fun deserialize_str(buffer: &mut ByteBuffer) {
+    let mut b = *buffer;
+    let start_pos = b.position;
+    let raw_res = buffer_read_u32_le(&mut b);
+    let mut raw_len: i64 = 0;
+    match raw_res {
+        Result::Ok(v) => { raw_len = v as i64 },
+        Result::Err(e) => {
+            let er: Result<str, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if raw_len > SERIALIZE_MAX_STRING_BYTES {
+        let er: Result<str, SerializeError> = Result::Err(ser_err_limit("serialized string length exceeds SERIALIZE_MAX_STRING_BYTES"));
+        return er
+    }
+    if raw_len > (b.length - b.position) {
+        let er: Result<str, SerializeError> = Result::Err(ser_err_from_buffer(buf_err_insufficient()));
+        return er
+    }
+    return match buffer_read_str(&mut b, raw_len) {
+        Result::Ok(s) => {
+            *buffer = b
+            let ok: Result<str, SerializeError> = Result::Ok(s);
+            ok
+        },
+        Result::Err(be) => {
+            let _s = buffer_seek(&mut b, start_pos);
+            *buffer = b
+            let er: Result<str, SerializeError> = Result::Err(ser_err_utf8(be.message));
+            er
+        },
+    }
+}
+
+// --- Trait Implementations for Primitives & `str` ---
+
+impl Serialize for u8 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_u8(*self, buffer) } }
+impl Deserialize for u8 { type Output = u8; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_u8(buffer) } }
+
+impl Serialize for i8 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_i8(*self, buffer) } }
+impl Deserialize for i8 { type Output = i8; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_i8(buffer) } }
+
+impl Serialize for u16 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_u16(*self, buffer) } }
+impl Deserialize for u16 { type Output = u16; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_u16(buffer) } }
+
+impl Serialize for i16 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_i16(*self, buffer) } }
+impl Deserialize for i16 { type Output = i16; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_i16(buffer) } }
+
+impl Serialize for u32 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_u32(*self, buffer) } }
+impl Deserialize for u32 { type Output = u32; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_u32(buffer) } }
+
+impl Serialize for i32 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_i32(*self, buffer) } }
+impl Deserialize for i32 { type Output = i32; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_i32(buffer) } }
+
+impl Serialize for u64 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_u64(*self, buffer) } }
+impl Deserialize for u64 { type Output = u64; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_u64(buffer) } }
+
+impl Serialize for i64 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_i64(*self, buffer) } }
+impl Deserialize for i64 { type Output = i64; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_i64(buffer) } }
+
+impl Serialize for bool { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_bool(*self, buffer) } }
+impl Deserialize for bool { type Output = bool; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_bool(buffer) } }
+
+impl Serialize for f32 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_f32(*self, buffer) } }
+impl Deserialize for f32 { type Output = f32; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_f32(buffer) } }
+
+impl Serialize for f64 { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_f64(*self, buffer) } }
+impl Deserialize for f64 { type Output = f64; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_f64(buffer) } }
+
+impl Serialize for Char { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_char(*self, buffer) } }
+impl Deserialize for Char { type Output = Char; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_char(buffer) } }
+
+impl Serialize for str { fun serialize(&self, buffer: &mut ByteBuffer) { return serialize_str(self, buffer) } }
+impl Deserialize for str { type Output = str; fun deserialize(buffer: &mut ByteBuffer) { return deserialize_str(buffer) } }
+
+// --- Collection, Option, and Result Serialization ---
+
+pub fun serialize_dyn_arr<T: Serialize>(arr: &DynArr<T>, buffer: &mut ByteBuffer, max_elems: i64) {
+    let n = dyn_len<T>(arr);
+    let cap = if max_elems < SERIALIZE_MAX_COLLECTION_LEN { max_elems } else { SERIALIZE_MAX_COLLECTION_LEN };
+    if cap < (0 as i64) || n > cap {
+        return err_ser(ser_err_limit("collection length exceeds configured maximum"))
+    }
+    let mut b = *buffer;
+    let start_len = b.length;
+    let start_pos = b.position;
+    match buffer_write_u32_le(&mut b, n as u32) {
+        Result::Err(e) => { return err_ser(ser_err_from_buffer(e)) },
+        Result::Ok(_) => {},
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        let item = dyn_get<T>(arr, i);
+        match item.serialize(&mut b) {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                let _t = buffer_truncate(&mut b, start_len);
+                let _s = buffer_seek(&mut b, start_pos);
+                *buffer = b
+                return err_ser(e)
+            },
+        }
+        i = i + (1 as i64)
+    }
+    *buffer = b
+    return ok_ser()
+}
+
+pub struct DecodeStep<T> {
+    buffer: ByteBuffer,
+    result: Result<T, SerializeError>,
+}
+
+pub fun decode_step_i32(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_i32(&mut b);
+    return DecodeStep<i32> { buffer: b, result: r }
+}
+
+pub fun decode_step_i64(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_i64(&mut b);
+    return DecodeStep<i64> { buffer: b, result: r }
+}
+
+pub fun decode_step_u32(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_u32(&mut b);
+    return DecodeStep<u32> { buffer: b, result: r }
+}
+
+pub fun decode_step_u64(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_u64(&mut b);
+    return DecodeStep<u64> { buffer: b, result: r }
+}
+
+pub fun decode_step_u8(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_u8(&mut b);
+    return DecodeStep<u8> { buffer: b, result: r }
+}
+
+pub fun decode_step_bool(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_bool(&mut b);
+    return DecodeStep<bool> { buffer: b, result: r }
+}
+
+pub fun decode_step_f32(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_f32(&mut b);
+    return DecodeStep<f32> { buffer: b, result: r }
+}
+
+pub fun decode_step_f64(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_f64(&mut b);
+    return DecodeStep<f64> { buffer: b, result: r }
+}
+
+pub fun decode_step_char(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_char(&mut b);
+    return DecodeStep<Char> { buffer: b, result: r }
+}
+
+pub fun decode_step_str(buf: ByteBuffer) {
+    let mut b = buf;
+    let r = deserialize_str(&mut b);
+    return DecodeStep<str> { buffer: b, result: r }
+}
+
+pub fun deserialize_dyn_arr<T>(
+    buffer: &mut ByteBuffer,
+    read_item: fun(ByteBuffer) -> DecodeStep<T>,
+    max_elems: i64,
+) {
+    let mut b = *buffer;
+    let cap = if max_elems < SERIALIZE_MAX_COLLECTION_LEN { max_elems } else { SERIALIZE_MAX_COLLECTION_LEN };
+    let cnt_res = buffer_read_u32_le(&mut b);
+    let mut count: i64 = 0;
+    match cnt_res {
+        Result::Ok(v) => { count = v as i64 },
+        Result::Err(e) => {
+            let er: Result<DynArr<T>, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if cap < (0 as i64) || count > cap {
+        let er: Result<DynArr<T>, SerializeError> = Result::Err(ser_err_limit("serialized collection count exceeds limit"));
+        return er
+    }
+    if count > (b.length - b.position) {
+        let er: Result<DynArr<T>, SerializeError> = Result::Err(ser_err_from_buffer(buf_err_insufficient()));
+        return er
+    }
+    let mut out = dyn_empty<T>();
+    if count > (0 as i64) {
+        out = dyn_grow<T>(out, count)
+    }
+    let mut i: i64 = 0;
+    while i < count {
+        let step = read_item(b);
+        b = step.buffer
+        match step.result {
+            Result::Ok(item) => { out = dyn_push<T>(out, item) },
+            Result::Err(e) => {
+                let er: Result<DynArr<T>, SerializeError> = Result::Err(e);
+                return er
+            },
+        }
+        i = i + (1 as i64)
+    }
+    *buffer = b
+    let ok: Result<DynArr<T>, SerializeError> = Result::Ok(out);
+    return ok
+}
+
+pub fun serialize_option<T: Serialize>(opt: &Option<T>, buffer: &mut ByteBuffer) {
+    let mut b = *buffer;
+    let start_len = b.length;
+    let start_pos = b.position;
+    return match *opt {
+        Option::None => {
+            match buffer_write_u8(&mut b, 0 as u8) {
+                Result::Ok(_) => { *buffer = b; ok_ser() },
+                Result::Err(e) => err_ser(ser_err_from_buffer(e)),
+            }
+        },
+        Option::Some(v) => {
+            match buffer_write_u8(&mut b, 1 as u8) {
+                Result::Err(e) => err_ser(ser_err_from_buffer(e)),
+                Result::Ok(_) => {
+                    match v.serialize(&mut b) {
+                        Result::Ok(_) => { *buffer = b; ok_ser() },
+                        Result::Err(e) => {
+                            let _t = buffer_truncate(&mut b, start_len);
+                            let _s = buffer_seek(&mut b, start_pos);
+                            *buffer = b
+                            err_ser(e)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fun deserialize_option<T>(
+    buffer: &mut ByteBuffer,
+    read_val: fun(ByteBuffer) -> DecodeStep<T>,
+) {
+    let mut b = *buffer;
+    let tag_res = buffer_read_u8(&mut b);
+    let mut tag: u8 = 0;
+    match tag_res {
+        Result::Ok(t) => { tag = t },
+        Result::Err(e) => {
+            let er: Result<Option<T>, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if tag == (0 as u8) {
+        *buffer = b
+        let none: Option<T> = Option::None;
+        let ok: Result<Option<T>, SerializeError> = Result::Ok(none);
+        return ok
+    }
+    if tag == (1 as u8) {
+        let step = read_val(b);
+        return match step.result {
+            Result::Ok(v) => {
+                *buffer = step.buffer
+                let some: Option<T> = Option::Some(v);
+                let ok: Result<Option<T>, SerializeError> = Result::Ok(some);
+                ok
+            },
+            Result::Err(e) => {
+                let er: Result<Option<T>, SerializeError> = Result::Err(e);
+                er
+            },
+        }
+    }
+    let er: Result<Option<T>, SerializeError> = Result::Err(ser_err_invalid("invalid Option tag (expected 0 or 1)"));
+    return er
+}
+
+pub fun serialize_result<T: Serialize, E: Serialize>(res: &Result<T, E>, buffer: &mut ByteBuffer) {
+    let mut b = *buffer;
+    let start_len = b.length;
+    let start_pos = b.position;
+    return match *res {
+        Result::Ok(v) => {
+            match buffer_write_u8(&mut b, 0 as u8) {
+                Result::Err(e) => err_ser(ser_err_from_buffer(e)),
+                Result::Ok(_) => {
+                    match v.serialize(&mut b) {
+                        Result::Ok(_) => { *buffer = b; ok_ser() },
+                        Result::Err(e) => {
+                            let _t = buffer_truncate(&mut b, start_len);
+                            let _s = buffer_seek(&mut b, start_pos);
+                            *buffer = b
+                            err_ser(e)
+                        },
+                    }
+                },
+            }
+        },
+        Result::Err(err_v) => {
+            match buffer_write_u8(&mut b, 1 as u8) {
+                Result::Err(e) => err_ser(ser_err_from_buffer(e)),
+                Result::Ok(_) => {
+                    match err_v.serialize(&mut b) {
+                        Result::Ok(_) => { *buffer = b; ok_ser() },
+                        Result::Err(e) => {
+                            let _t = buffer_truncate(&mut b, start_len);
+                            let _s = buffer_seek(&mut b, start_pos);
+                            *buffer = b
+                            err_ser(e)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub fun deserialize_result<T, E>(
+    buffer: &mut ByteBuffer,
+    read_ok: fun(ByteBuffer) -> DecodeStep<T>,
+    read_err: fun(ByteBuffer) -> DecodeStep<E>,
+) {
+    let mut b = *buffer;
+    let tag_res = buffer_read_u8(&mut b);
+    let mut tag: u8 = 0;
+    match tag_res {
+        Result::Ok(t) => { tag = t },
+        Result::Err(e) => {
+            let er: Result<Result<T, E>, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if tag == (0 as u8) {
+        let step = read_ok(b);
+        return match step.result {
+            Result::Ok(v) => {
+                *buffer = step.buffer
+                let inner: Result<T, E> = Result::Ok(v);
+                let ok: Result<Result<T, E>, SerializeError> = Result::Ok(inner);
+                ok
+            },
+            Result::Err(e) => {
+                let er: Result<Result<T, E>, SerializeError> = Result::Err(e);
+                er
+            },
+        }
+    }
+    if tag == (1 as u8) {
+        let step = read_err(b);
+        return match step.result {
+            Result::Ok(v) => {
+                *buffer = step.buffer
+                let inner: Result<T, E> = Result::Err(v);
+                let ok: Result<Result<T, E>, SerializeError> = Result::Ok(inner);
+                ok
+            },
+            Result::Err(e) => {
+                let er: Result<Result<T, E>, SerializeError> = Result::Err(e);
+                er
+            },
+        }
+    }
+    let er: Result<Result<T, E>, SerializeError> = Result::Err(ser_err_invalid("invalid Result tag (expected 0 or 1)"));
+    return er
+}
+
+// --- Versioned Framing Format (`"FLCN"` + version u16 LE + byte_order u8 + reserved u8 + len u32 LE) ---
+
+pub struct VersionedHeader {
+    version: u16,
+    byte_order: u8,
+    payload_len: i64,
+}
+
+pub fun serialize_versioned<T: Serialize>(value: &T, out: &mut ByteBuffer, max_payload: i64) {
+    let cap = if max_payload < SERIALIZE_MAX_PAYLOAD_BYTES { max_payload } else { SERIALIZE_MAX_PAYLOAD_BYTES };
+    if cap < (0 as i64) {
+        return err_ser(ser_err_limit("negative max_payload limit"))
+    }
+    let mut b = *out;
+    let header_start = b.length;
+    if b.position != header_start {
+        return err_ser(ser_err_invalid("serialize_versioned requires buffer position at end"))
+    }
+    // Write 12-byte header: "FLCN", version=1, byte_order=0 (LE), reserved=0, payload_len=0 placeholder.
+    match buffer_write_u8(&mut b, 70 as u8) { Result::Err(e) => { return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u8(&mut b, 76 as u8) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u8(&mut b, 67 as u8) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u8(&mut b, 78 as u8) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u16_le(&mut b, SERIALIZE_FORMAT_VERSION) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u8(&mut b, SERIALIZE_BYTE_ORDER_LE) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u8(&mut b, 0 as u8) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+    match buffer_write_u32_le(&mut b, 0 as u32) { Result::Err(e) => { let _t = buffer_truncate(&mut b, header_start); *out = b; return err_ser(ser_err_from_buffer(e)) }, Result::Ok(_) => {} }
+
+    let payload_start = b.position;
+    match value.serialize(&mut b) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            let _t = buffer_truncate(&mut b, header_start);
+            *out = b
+            return err_ser(e)
+        },
+    }
+    let payload_len = b.position - payload_start;
+    if payload_len < (0 as i64) || payload_len > cap {
+        let _t = buffer_truncate(&mut b, header_start);
+        *out = b
+        return err_ser(ser_err_limit("serialized payload exceeds max_payload"))
+    }
+    return match write_u32_le(&mut b.data, header_start + (8 as i64), payload_len as u32) {
+        Result::Ok(_) => {
+            *out = b
+            ok_ser()
+        },
+        Result::Err(_) => {
+            let _t = buffer_truncate(&mut b, header_start);
+            *out = b
+            err_ser(ser_err_overflow("failed to patch versioned payload length"))
+        },
+    }
+}
+
+pub fun deserialize_versioned_header(buffer: &mut ByteBuffer, max_payload: i64) {
+    let cap = if max_payload < SERIALIZE_MAX_PAYLOAD_BYTES { max_payload } else { SERIALIZE_MAX_PAYLOAD_BYTES };
+    let mut b = *buffer;
+    if (b.length - b.position) < SERIALIZE_HEADER_BYTES {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(buf_err_insufficient()));
+        return er
+    }
+    let m0 = buffer_read_u8(&mut b);
+    let m1 = buffer_read_u8(&mut b);
+    let m2 = buffer_read_u8(&mut b);
+    let m3 = buffer_read_u8(&mut b);
+    let magic_ok = match m0 {
+        Result::Ok(b0) => match m1 {
+            Result::Ok(b1) => match m2 {
+                Result::Ok(b2) => match m3 {
+                    Result::Ok(b3) => b0 == (70 as u8) && b1 == (76 as u8) && b2 == (67 as u8) && b3 == (78 as u8),
+                    Result::Err(_) => false,
+                },
+                Result::Err(_) => false,
+            },
+            Result::Err(_) => false,
+        },
+        Result::Err(_) => false,
+    };
+    if !magic_ok {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_magic());
+        return er
+    }
+    let ver_res = buffer_read_u16_le(&mut b);
+    let mut ver: u16 = 0;
+    match ver_res {
+        Result::Ok(v) => { ver = v },
+        Result::Err(e) => {
+            let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if ver != SERIALIZE_FORMAT_VERSION {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_version());
+        return er
+    }
+    let order_res = buffer_read_u8(&mut b);
+    let mut order: u8 = 0;
+    match order_res {
+        Result::Ok(v) => { order = v },
+        Result::Err(e) => {
+            let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if order != SERIALIZE_BYTE_ORDER_LE {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_byte_order());
+        return er
+    }
+    let res_res = buffer_read_u8(&mut b);
+    let mut reserved: u8 = 0;
+    match res_res {
+        Result::Ok(v) => { reserved = v },
+        Result::Err(e) => {
+            let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if reserved != (0 as u8) {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_invalid("non-zero reserved byte in versioned header"));
+        return er
+    }
+    let plen_res = buffer_read_u32_le(&mut b);
+    let mut payload_len: i64 = 0;
+    match plen_res {
+        Result::Ok(v) => { payload_len = v as i64 },
+        Result::Err(e) => {
+            let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(e));
+            return er
+        },
+    }
+    if cap < (0 as i64) || payload_len > cap {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_limit("versioned payload exceeds max_payload"));
+        return er
+    }
+    if payload_len > (b.length - b.position) {
+        let er: Result<VersionedHeader, SerializeError> = Result::Err(ser_err_from_buffer(buf_err_insufficient()));
+        return er
+    }
+    *buffer = b
+    let hdr = VersionedHeader { version: ver, byte_order: order, payload_len: payload_len };
+    let ok: Result<VersionedHeader, SerializeError> = Result::Ok(hdr);
+    return ok
+}
+
+pub fun deserialize_versioned<T>(
+    buffer: &mut ByteBuffer,
+    read_val: fun(ByteBuffer) -> DecodeStep<T>,
+    max_payload: i64,
+) {
+    let mut b = *buffer;
+    let hdr_res = deserialize_versioned_header(&mut b, max_payload);
+    let mut hdr = VersionedHeader { version: 0 as u16, byte_order: 0 as u8, payload_len: 0 as i64 };
+    match hdr_res {
+        Result::Ok(h) => { hdr = h },
+        Result::Err(e) => {
+            let er: Result<T, SerializeError> = Result::Err(e);
+            return er
+        },
+    }
+    let payload_start = b.position;
+    let step = read_val(b);
+    let after = step.buffer;
+    return match step.result {
+        Result::Err(e) => {
+            let er: Result<T, SerializeError> = Result::Err(e);
+            er
+        },
+        Result::Ok(val) => {
+            let consumed = after.position - payload_start;
+            if consumed != hdr.payload_len {
+                let er: Result<T, SerializeError> = Result::Err(ser_err_invalid("versioned payload length mismatch"));
+                er
+            } else {
+                *buffer = after
+                let ok: Result<T, SerializeError> = Result::Ok(val);
+                ok
+            }
+        },
+    }
+}

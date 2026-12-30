@@ -1,0 +1,44 @@
+// core.sys: platform-isolated OS, architecture, cwd, env, and process ID queries.
+import core.string
+
+extern "C" {
+    fun sys_os() -> str
+    fun sys_arch() -> str
+    fun sys_cwd() -> str
+    fun sys_env(key: &str) -> str
+    fun sys_has_env(key: &str) -> bool
+    fun sys_pid() -> i64
+    fun sys_temp_dir() -> str
+    fun sys_home_dir() -> str
+    fun sys_cpu_count() -> i64
+    fun rt_process_set_cwd(path: &str) -> i32
+    fun rt_process_env_set(key: &str, val: &str) -> i32
+    fun rt_process_env_remove(key: &str) -> i32
+}
+
+pub fun sys_is_windows() {
+    let os = sys_os()
+    return str_eq(&os, &"windows")
+}
+
+pub fun sys_is_linux() {
+    let os = sys_os()
+    return str_eq(&os, &"linux")
+}
+
+pub fun sys_is_macos() {
+    let os = sys_os()
+    return str_eq(&os, &"macos")
+}
+
+pub fun sys_set_cwd(path: &str) {
+    return rt_process_set_cwd(path)
+}
+
+pub fun sys_set_env(key: &str, val: &str) {
+    return rt_process_env_set(key, val)
+}
+
+pub fun sys_remove_env(key: &str) {
+    return rt_process_env_remove(key)
+}

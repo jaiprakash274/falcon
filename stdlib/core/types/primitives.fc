@@ -1,0 +1,25 @@
+// core.primitives: foundational scalar constants and helpers.
+
+pub fun bool_id(value: bool) {
+    return value
+}
+
+pub fun i32_zero() {
+    return 0
+}
+
+pub fun i32_one() {
+    return 1
+}
+
+pub fun i64_zero() {
+    return 0 as i64
+}
+
+pub fun i64_one() {
+    return 1 as i64
+}
+
+pub fun f64_zero() {
+    return 0.0
+}

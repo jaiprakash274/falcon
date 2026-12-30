@@ -1,0 +1,267 @@
+import core.array
+import core.algo
+import core.time
+import core.math
+import core.sys
+
+fun xorshift64(s: i64) {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ ((x as u64 >> 7) as i64)
+    x = x ^ (x << 17)
+    return x
+}
+
+fun bench_matmul() {
+    let n: i64 = 256
+    let nn: i64 = 65536
+    let mut a = flat_with_capacity<f64>(nn)
+    let mut b = flat_with_capacity<f64>(nn)
+    let mut c = flat_with_capacity<f64>(nn)
+    let mut idx: i64 = 0
+    while idx < nn {
+        a.push(((idx * 17 + 3) & 255) as f64 / 256.0)
+        b.push(((idx * 31 + 7) & 255) as f64 / 256.0)
+        c.push(0.0)
+        idx += 1
+    }
+    let t0 = Instant::now()
+    let mut round: i64 = 0
+    while round < 4 {
+        idx = 0
+        while idx < nn { c.set(idx, 0.0); idx += 1 }
+        let mut i: i64 = 0
+        while i < n {
+            let row = i * n
+            let mut k: i64 = 0
+            while k < n {
+                let aik = a.get(row + k)
+                let krow = k * n
+                let mut j: i64 = 0
+                while j < n {
+                    c.set(row + j, c.get(row + j) + aik * b.get(krow + j))
+                    j += 1
+                }
+                k += 1
+            }
+            i += 1
+        }
+        round += 1
+    }
+    let mut sum: f64 = 0.0
+    idx = 0
+    while idx < nn { sum += c.get(idx); idx += 1 }
+    let ms = t0.elapsed_ms()
+    println("matmul: ms={ms:.2} chk={sum as i64}")
+    return ms
+}
+
+fun bench_nbody() {
+    let n: i64 = 256
+    let mut px = flat_with_capacity<f64>(n)
+    let mut py = flat_with_capacity<f64>(n)
+    let mut pz = flat_with_capacity<f64>(n)
+    let mut vx = flat_with_capacity<f64>(n)
+    let mut vy = flat_with_capacity<f64>(n)
+    let mut vz = flat_with_capacity<f64>(n)
+    let mut i: i64 = 0
+    while i < n {
+        px.push((i as f64) * 0.1)
+        py.push(((i * 3) as f64) * 0.05)
+        pz.push(((i * 7) as f64) * 0.02)
+        vx.push(0.0)
+        vy.push(0.0)
+        vz.push(0.0)
+        i += 1
+    }
+    let dt: f64 = 0.01
+    let t0 = Instant::now()
+    let mut step: i64 = 0
+    while step < 20 {
+        let mut a: i64 = 0
+        while a < n {
+            let ax = px.get(a)
+            let ay = py.get(a)
+            let az = pz.get(a)
+            let mut fx: f64 = 0.0
+            let mut fy: f64 = 0.0
+            let mut fz: f64 = 0.0
+            let mut b: i64 = 0
+            while b < n {
+                if a != b {
+                    let dx = px.get(b) - ax
+                    let dy = py.get(b) - ay
+                    let dz = pz.get(b) - az
+                    let d2 = dx * dx + dy * dy + dz * dz + 0.0001
+                    let inv = 1.0 / (d2 * math_sqrt(d2))
+                    fx += dx * inv
+                    fy += dy * inv
+                    fz += dz * inv
+                }
+                b += 1
+            }
+            vx.set(a, vx.get(a) + fx * dt)
+            vy.set(a, vy.get(a) + fy * dt)
+            vz.set(a, vz.get(a) + fz * dt)
+            a += 1
+        }
+        a = 0
+        while a < n {
+            px.set(a, px.get(a) + vx.get(a) * dt)
+            py.set(a, py.get(a) + vy.get(a) * dt)
+            pz.set(a, pz.get(a) + vz.get(a) * dt)
+            a += 1
+        }
+        step += 1
+    }
+    let mut s: f64 = 0.0
+    i = 0
+    while i < n { s += px.get(i) + py.get(i) + pz.get(i); i += 1 }
+    let ms = t0.elapsed_ms()
+    println("nbody: ms={ms:.2} chk={(s * 1000.0) as i64}")
+    return ms
+}
+
+fun bench_sort_bsearch() {
+    let n: i64 = 16384
+    let mut sort_acc: i64 = 0
+    let mut bs_acc: i64 = 0
+    let t0 = Instant::now()
+    let mut r: i64 = 0
+    while r < 10 {
+        let cp = rt_stack_checkpoint()
+        let mut a = flat_with_capacity<i64>(n)
+        let mut seed: i64 = 991234 + r * 7919
+        let mut i: i64 = 0
+        while i < n {
+            seed = xorshift64(seed)
+            a.push(seed & 1048575)
+            i += 1
+        }
+        a = flat_sort_unstable<i64>(a)
+        sort_acc += a.get(0) + a.get(n / 2) + a.get(n - 1)
+        if r == 9 {
+            let mut q: i64 = 0
+            while q < 200000 {
+                let target = (q * 1315423911) & 1048575
+                match flat_binary_search<i64>(&a, target) {
+                    Result::Ok(idx) => { bs_acc += idx },
+                    Result::Err(ins) => { bs_acc += ins },
+                }
+                q += 1
+            }
+        }
+        rt_stack_restore(cp)
+        r += 1
+    }
+    let ms = t0.elapsed_ms()
+    println("sort_bsearch: ms={ms:.2} chk={sort_acc + bs_acc}")
+    return ms
+}
+
+fun bench_sieve() {
+    let n: i64 = 2000000
+    let mut total: i64 = 0
+    let t0 = Instant::now()
+    let mut r: i64 = 0
+    while r < 5 {
+        let cp = rt_stack_checkpoint()
+        let mut flags = flat_with_capacity<u8>(n + 1)
+        let mut i: i64 = 0
+        while i <= n { flags.push(1 as u8); i += 1 }
+        flags.set(0, 0 as u8)
+        flags.set(1, 0 as u8)
+        let mut p: i64 = 2
+        while p * p <= n {
+            if flags.get(p) != (0 as u8) {
+                let mut m = p * p
+                while m <= n {
+                    flags.set(m, 0 as u8)
+                    m += p
+                }
+            }
+            p += 1
+        }
+        let mut cnt: i64 = 0
+        i = 2
+        while i <= n {
+            if flags.get(i) != (0 as u8) { cnt += 1 }
+            i += 1
+        }
+        total += cnt
+        rt_stack_restore(cp)
+        r += 1
+    }
+    let ms = t0.elapsed_ms()
+    println("sieve: ms={ms:.2} chk={total}")
+    return ms
+}
+
+fun bench_hash_probe() {
+    let cap: i64 = 524288
+    let mask: i64 = 524287
+    let mut keys = flat_with_capacity<i64>(cap)
+    let mut vals = flat_with_capacity<i64>(cap)
+    let mut i: i64 = 0
+    while i < cap { keys.push(-1); vals.push(0); i += 1 }
+    let t0 = Instant::now()
+    i = 0
+    while i < 200000 {
+        let key = ((i * 2654435761) ^ 1515870810) & 2147483647
+        let mut slot = ((key * -7046029254386353131) >> 45) & mask
+        while true {
+            let cur = keys.get(slot)
+            if cur == -1 || cur == key {
+                keys.set(slot, key)
+                vals.set(slot, i + 1)
+                break
+            }
+            slot = (slot + 1) & mask
+        }
+        i += 1
+    }
+    let mut acc: i64 = 0
+    let mut q: i64 = 0
+    while q < 400000 {
+        let key = ((q * 2654435761) ^ 1515870810) & 2147483647
+        let mut slot = ((key * -7046029254386353131) >> 45) & mask
+        while true {
+            let cur = keys.get(slot)
+            if cur == key {
+                acc += vals.get(slot)
+                break
+            }
+            if cur == -1 { break }
+            slot = (slot + 1) & mask
+        }
+        q += 1
+    }
+    let ms = t0.elapsed_ms()
+    println("hash_probe: ms={ms:.2} chk={acc}")
+    return ms
+}
+
+fun bench_loop_100m() {
+    let t0 = Instant::now()
+    let mut acc: i64 = 1
+    let mut i: i64 = 0
+    while i < 100000000 {
+        acc = (acc * 1103515245 + 12345 + i) & 2147483647
+        i += 1
+    }
+    let ms = t0.elapsed_ms()
+    println("loop_100m: ms={ms:.2} chk={acc}")
+    return ms
+}
+
+fun main() {
+    let _sl = rt_stack_set_limit(134217728)
+    let m1 = bench_matmul()
+    let m2 = bench_nbody()
+    let m3 = bench_sort_bsearch()
+    let m4 = bench_sieve()
+    let m5 = bench_hash_probe()
+    let m6 = bench_loop_100m()
+    let total = m1 + m2 + m3 + m4 + m5 + m6
+    println("total_ms={total:.2}")
+}

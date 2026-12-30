@@ -1,0 +1,196 @@
+// core.udp: bounded, datagram-preserving UDP sockets over native OS sockets.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Preserves datagram boundaries, detects truncation (`DatagramTooLarge`), distinguishes zero-length
+// datagrams (returns `Ok(UdpDatagram { data: empty, ... })`) from errors/timeouts, and validates
+// socket handles via the bounded runtime handle registry.
+import core.net
+import core.array
+import core.result
+
+pub const UDP_STATE_CLOSED: i32 = 0
+pub const UDP_STATE_BOUND: i32 = 1
+pub const UDP_STATE_CONNECTED: i32 = 2
+pub const UDP_MAX_DATAGRAM_BYTES: i64 = 65507
+
+extern "C" {
+    fun rt_net_udp_bind(family: i32, addr_hdr: &DynArr<u8>, port: i32, out_handle: &mut i64) -> i32
+    fun rt_net_udp_connect(handle: i64, family: i32, addr_hdr: &DynArr<u8>, port: i32) -> i32
+    fun rt_net_udp_send_to(handle: i64, family: i32, addr_hdr: &DynArr<u8>, port: i32, src_hdr: &DynArr<u8>, offset: i64, len: i64) -> i32
+    fun rt_net_udp_recv_from(handle: i64, max_bytes: i64, out_hdr: &mut DynArr<u8>, out_peer_hdr: &mut DynArr<u8>) -> i32
+}
+
+pub struct UdpSocket {
+    handle: i64,
+    state: i32,
+}
+
+pub struct UdpDatagram {
+    data: DynArr<u8>,
+    peer: SocketAddress,
+}
+
+fun ok_udp_bool() {
+    let ok: Result<bool, NetworkError> = Result::Ok(true);
+    return ok
+}
+
+fun err_udp_bool(e: NetworkError) {
+    let er: Result<bool, NetworkError> = Result::Err(e);
+    return er
+}
+
+pub fun udp_bind(addr: &SocketAddress) {
+    if !port_is_valid((*addr).port) {
+        let er: Result<UdpSocket, NetworkError> = Result::Err(net_err_invalid_port("invalid UDP bind port"));
+        return er
+    }
+    let fam = ip_family(&(*addr).ip);
+    let bytes = ip_to_bytes(&(*addr).ip);
+    let mut handle: i64 = 0;
+    let rc = rt_net_udp_bind(fam, &bytes, (*addr).port, &mut handle);
+    if rc < 0 {
+        let er: Result<UdpSocket, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<UdpSocket, NetworkError> = Result::Ok(UdpSocket { handle: handle, state: UDP_STATE_BOUND });
+    return ok
+}
+
+pub fun udp_connect(sock: &mut UdpSocket, addr: &SocketAddress) {
+    if (*sock).state == UDP_STATE_CLOSED {
+        return err_udp_bool(net_err_from_rt(-13))
+    }
+    if !port_is_valid((*addr).port) {
+        return err_udp_bool(net_err_invalid_port("invalid UDP target port"))
+    }
+    let fam = ip_family(&(*addr).ip);
+    let bytes = ip_to_bytes(&(*addr).ip);
+    let rc = rt_net_udp_connect((*sock).handle, fam, &bytes, (*addr).port);
+    if rc < 0 {
+        return err_udp_bool(net_err_from_rt(rc))
+    }
+    (*sock).state = UDP_STATE_CONNECTED
+    return ok_udp_bool()
+}
+
+pub fun udp_send_to(sock: &UdpSocket, data: &DynArr<u8>, target: &SocketAddress) {
+    if (*sock).state == UDP_STATE_CLOSED {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let n = dyn_len<u8>(data);
+    if n > UDP_MAX_DATAGRAM_BYTES {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(-15));
+        return er
+    }
+    let fam = ip_family(&(*target).ip);
+    let bytes = ip_to_bytes(&(*target).ip);
+    let rc = rt_net_udp_send_to((*sock).handle, fam, &bytes, (*target).port, data, 0 as i64, n);
+    if rc < 0 {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, NetworkError> = Result::Ok(rc as i64);
+    return ok
+}
+
+pub fun udp_receive_from(sock: &UdpSocket, max_bytes: i64) {
+    if (*sock).state == UDP_STATE_CLOSED {
+        let er: Result<UdpDatagram, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    if max_bytes < (0 as i64) {
+        let er: Result<UdpDatagram, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut cap = max_bytes;
+    if cap > UDP_MAX_DATAGRAM_BYTES {
+        cap = UDP_MAX_DATAGRAM_BYTES
+    }
+    let mut data = dyn_empty<u8>();
+    let mut peer_rec = dyn_empty<u8>();
+    let rc = rt_net_udp_recv_from((*sock).handle, cap, &mut data, &mut peer_rec);
+    if rc < 0 {
+        let er: Result<UdpDatagram, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return match socket_addr_decode_rec(&peer_rec) {
+        Result::Ok(peer) => {
+            let ok: Result<UdpDatagram, NetworkError> = Result::Ok(UdpDatagram { data: data, peer: peer });
+            ok
+        },
+        Result::Err(e) => {
+            let er: Result<UdpDatagram, NetworkError> = Result::Err(e);
+            er
+        },
+    }
+}
+
+pub fun udp_send(sock: &UdpSocket, data: &DynArr<u8>) {
+    if (*sock).state != UDP_STATE_CONNECTED {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let n = dyn_len<u8>(data);
+    if n > UDP_MAX_DATAGRAM_BYTES {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(-15));
+        return er
+    }
+    let dummy = dyn_empty<u8>();
+    let rc = rt_net_udp_send_to((*sock).handle, 0, &dummy, 0, data, 0 as i64, n);
+    if rc < 0 {
+        let er: Result<i64, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, NetworkError> = Result::Ok(rc as i64);
+    return ok
+}
+
+pub fun udp_receive(sock: &UdpSocket, max_bytes: i64) {
+    if (*sock).state != UDP_STATE_CONNECTED {
+        let er: Result<DynArr<u8>, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    return match udp_receive_from(sock, max_bytes) {
+        Result::Ok(dg) => { let ok: Result<DynArr<u8>, NetworkError> = Result::Ok(dg.data); ok },
+        Result::Err(e) => { let er: Result<DynArr<u8>, NetworkError> = Result::Err(e); er },
+    }
+}
+
+pub fun udp_local_address(sock: &UdpSocket) {
+    if (*sock).state == UDP_STATE_CLOSED {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(-13));
+        return er
+    }
+    let mut rec = dyn_empty<u8>();
+    let rc = rt_net_sock_addr((*sock).handle, 0, &mut rec);
+    if rc < 0 {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    return socket_addr_decode_rec(&rec)
+}
+
+pub fun udp_close(sock: &mut UdpSocket) {
+    let h = (*sock).handle;
+    (*sock).handle = 0 as i64
+    (*sock).state = UDP_STATE_CLOSED
+    let rc = rt_net_sock_close(h);
+    if rc < 0 { return err_udp_bool(net_err_from_rt(rc)) }
+    return ok_udp_bool()
+}
+
+pub fun udp_set_read_timeout(sock: &UdpSocket, timeout_ms: i32) {
+    if (*sock).state == UDP_STATE_CLOSED { return err_udp_bool(net_err_from_rt(-13)) }
+    let rc = rt_net_sock_set_timeout((*sock).handle, 0, timeout_ms);
+    if rc < 0 { return err_udp_bool(net_err_from_rt(rc)) }
+    return ok_udp_bool()
+}
+
+pub fun udp_set_write_timeout(sock: &UdpSocket, timeout_ms: i32) {
+    if (*sock).state == UDP_STATE_CLOSED { return err_udp_bool(net_err_from_rt(-13)) }
+    let rc = rt_net_sock_set_timeout((*sock).handle, 1, timeout_ms);
+    if rc < 0 { return err_udp_bool(net_err_from_rt(rc)) }
+    return ok_udp_bool()
+}

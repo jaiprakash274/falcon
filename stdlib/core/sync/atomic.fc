@@ -1,0 +1,225 @@
+// core.atomic: native lock-free-capable atomic primitives with validated memory ordering.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+// Also defines shared SyncErrorKind, SyncError, and sync_err_from_rt reused by sync modules.
+import core.error
+import core.result
+
+extern "C" {
+    fun rt_sync_atomic_create(init_val: u64, out_handle: &mut i64) -> i32
+    fun rt_sync_atomic_close(handle: i64) -> i32
+    fun rt_sync_atomic_load(handle: i64, order: i32, out_val: &mut u64) -> i32
+    fun rt_sync_atomic_store(handle: i64, val: u64, order: i32) -> i32
+    fun rt_sync_atomic_swap(handle: i64, val: u64, order: i32, out_prev: &mut u64) -> i32
+    fun rt_sync_atomic_cas(handle: i64, expected: u64, desired: u64, succ_order: i32, fail_order: i32, out_actual: &mut u64) -> i32
+    fun rt_sync_atomic_rmw(handle: i64, op: i32, val: u64, order: i32, out_prev: &mut u64) -> i32
+    fun rt_sync_atomic_is_lock_free(width: i32) -> i32
+}
+
+pub enum SyncErrorKind {
+    InvalidHandle, AlreadyLocked, NotLocked, InvalidUnlock, ResourceExhausted,
+    ChannelFull, ChannelEmpty, ChannelClosed, Timeout, InvalidCapacity,
+    InvalidState, CounterOverflow, UnsupportedOperation, InitializationFailed, InvalidOrder,
+}
+
+pub struct SyncError { kind: SyncErrorKind, code: i32, message: str }
+
+pub fun sync_err(kind: SyncErrorKind, code: i32, msg: str) { return SyncError { kind: kind, code: code, message: msg } }
+
+pub fun sync_err_from_rt(rc: i32) {
+    return match rc {
+        -1 => sync_err(SyncErrorKind::InvalidHandle, err_invalid(), "invalid or closed sync handle"),
+        -2 => sync_err(SyncErrorKind::AlreadyLocked, err_io(), "lock already held"),
+        -3 => sync_err(SyncErrorKind::NotLocked, err_invalid(), "synchronization object is not locked"),
+        -4 => sync_err(SyncErrorKind::InvalidUnlock, err_permission(), "unlock attempted by non-owner thread"),
+        -5 => sync_err(SyncErrorKind::ResourceExhausted, err_full(), "sync handle table exhausted"),
+        -6 => sync_err(SyncErrorKind::ChannelFull, err_full(), "channel is full"),
+        -7 => sync_err(SyncErrorKind::ChannelEmpty, err_empty(), "channel is empty"),
+        -8 => sync_err(SyncErrorKind::ChannelClosed, err_io(), "channel is closed"),
+        -9 => sync_err(SyncErrorKind::Timeout, err_io(), "synchronization wait timed out"),
+        -10 => sync_err(SyncErrorKind::InvalidCapacity, err_invalid(), "invalid capacity or message size"),
+        -11 => sync_err(SyncErrorKind::InvalidState, err_invalid(), "invalid synchronization state"),
+        -12 => sync_err(SyncErrorKind::CounterOverflow, err_overflow(), "synchronization counter overflow"),
+        -13 => sync_err(SyncErrorKind::UnsupportedOperation, err_invalid(), "unsupported sync operation"),
+        -14 => sync_err(SyncErrorKind::InitializationFailed, err_io(), "initialization failed"),
+        -15 => sync_err(SyncErrorKind::InvalidOrder, err_invalid(), "invalid atomic memory ordering"),
+        _ => sync_err(SyncErrorKind::InvalidState, err_io(), "unknown sync error"),
+    }
+}
+
+pub fun ok_sync_bool() { let ok: Result<bool, SyncError> = Result::Ok(true); return ok }
+pub fun err_sync_bool(e: SyncError) { let er: Result<bool, SyncError> = Result::Err(e); return er }
+
+pub enum MemoryOrder { Relaxed, Acquire, Release, AcqRel, SeqCst }
+
+pub fun memory_order_code(order: MemoryOrder) {
+    return match order {
+        MemoryOrder::Relaxed => 0, MemoryOrder::Acquire => 1, MemoryOrder::Release => 2,
+        MemoryOrder::AcqRel => 3, MemoryOrder::SeqCst => 4,
+    }
+}
+
+pub fun atomic_is_lock_free(width: i32) { return rt_sync_atomic_is_lock_free(width) == 1 }
+
+pub struct AtomicBool { handle: i64 }
+pub struct AtomicI32 { handle: i64 }
+pub struct AtomicU32 { handle: i64 }
+pub struct AtomicI64 { handle: i64 }
+pub struct AtomicU64 { handle: i64 }
+pub struct CasResult<T> { exchanged: bool, actual: T }
+
+// --- Shared Checked Raw Helpers (zero duplication across scalar atomics) ---
+
+fun mask_u32() { return 4294967295 as u64 }
+fun b2u(v: bool) { return if v { 1 as u64 } else { 0 as u64 } }
+
+fun raw_create(init_val: u64) {
+    let mut h: i64 = 0
+    let rc = rt_sync_atomic_create(init_val, &mut h)
+    if rc != 0 { let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<i64, SyncError> = Result::Ok(h); return ok
+}
+
+fun raw_close(h: i64) {
+    let rc = rt_sync_atomic_close(h)
+    return if rc != 0 { err_sync_bool(sync_err_from_rt(rc)) } else { ok_sync_bool() }
+}
+
+fun raw_load(h: i64, order: MemoryOrder) {
+    let mut out: u64 = 0
+    let rc = rt_sync_atomic_load(h, memory_order_code(order), &mut out)
+    if rc != 0 { let er: Result<u64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<u64, SyncError> = Result::Ok(out); return ok
+}
+
+fun raw_store(h: i64, val: u64, order: MemoryOrder) {
+    let rc = rt_sync_atomic_store(h, val, memory_order_code(order))
+    return if rc != 0 { err_sync_bool(sync_err_from_rt(rc)) } else { ok_sync_bool() }
+}
+
+fun raw_swap(h: i64, val: u64, order: MemoryOrder) {
+    let mut prev: u64 = 0
+    let rc = rt_sync_atomic_swap(h, val, memory_order_code(order), &mut prev)
+    if rc != 0 { let er: Result<u64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<u64, SyncError> = Result::Ok(prev); return ok
+}
+
+fun raw_cas(h: i64, expected: u64, desired: u64, succ: MemoryOrder, fail: MemoryOrder) {
+    let mut act: u64 = 0
+    let rc = rt_sync_atomic_cas(h, expected, desired, memory_order_code(succ), memory_order_code(fail), &mut act)
+    if rc < 0 { let er: Result<CasResult<u64>, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<CasResult<u64>, SyncError> = Result::Ok(CasResult { exchanged: rc == 1, actual: act }); return ok
+}
+
+fun raw_rmw(h: i64, op: i32, val: u64, order: MemoryOrder) {
+    let mut prev: u64 = 0
+    let rc = rt_sync_atomic_rmw(h, op, val, memory_order_code(order), &mut prev)
+    if rc != 0 { let er: Result<u64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<u64, SyncError> = Result::Ok(prev); return ok
+}
+
+fun res_bool(r: Result<u64, SyncError>) { return match r { Result::Ok(v) => { let ok: Result<bool, SyncError> = Result::Ok(v != 0); ok }, Result::Err(e) => { let er: Result<bool, SyncError> = Result::Err(e); er } } }
+fun res_u32(r: Result<u64, SyncError>) { return match r { Result::Ok(v) => { let ok: Result<u32, SyncError> = Result::Ok((v & mask_u32()) as u32); ok }, Result::Err(e) => { let er: Result<u32, SyncError> = Result::Err(e); er } } }
+fun res_i32(r: Result<u64, SyncError>) { return match r { Result::Ok(v) => { let ok: Result<i32, SyncError> = Result::Ok(((v & mask_u32()) as u32) as i32); ok }, Result::Err(e) => { let er: Result<i32, SyncError> = Result::Err(e); er } } }
+fun res_i64(r: Result<u64, SyncError>) { return match r { Result::Ok(v) => { let ok: Result<i64, SyncError> = Result::Ok(v as i64); ok }, Result::Err(e) => { let er: Result<i64, SyncError> = Result::Err(e); er } } }
+
+// --- AtomicBool ---
+
+pub fun atomic_bool_new(init_val: bool) { return match raw_create(b2u(init_val)) { Result::Ok(h) => { let ok: Result<AtomicBool, SyncError> = Result::Ok(AtomicBool { handle: h }); ok }, Result::Err(e) => { let er: Result<AtomicBool, SyncError> = Result::Err(e); er } } }
+pub fun atomic_bool_from_handle(h: i64) { return AtomicBool { handle: h } }
+pub fun atomic_bool_close(a: &mut AtomicBool) { let h = (*a).handle; (*a).handle = 0; return raw_close(h) }
+pub fun atomic_bool_load(a: &AtomicBool, order: MemoryOrder) { return res_bool(raw_load((*a).handle, order)) }
+pub fun atomic_bool_store(a: &AtomicBool, val: bool, order: MemoryOrder) { return raw_store((*a).handle, b2u(val), order) }
+pub fun atomic_bool_swap(a: &AtomicBool, val: bool, order: MemoryOrder) { return res_bool(raw_swap((*a).handle, b2u(val), order)) }
+pub fun atomic_bool_compare_exchange(a: &AtomicBool, expected: bool, desired: bool, succ: MemoryOrder, fail: MemoryOrder) {
+    return match raw_cas((*a).handle, b2u(expected), b2u(desired), succ, fail) {
+        Result::Ok(c) => { let ok: Result<CasResult<bool>, SyncError> = Result::Ok(CasResult { exchanged: c.exchanged, actual: c.actual != 0 }); ok },
+        Result::Err(e) => { let er: Result<CasResult<bool>, SyncError> = Result::Err(e); er },
+    }
+}
+
+// --- AtomicU32 (exact 32-bit unsigned wrapping) ---
+
+pub fun atomic_u32_new(init_val: u32) { return match raw_create(init_val as u64) { Result::Ok(h) => { let ok: Result<AtomicU32, SyncError> = Result::Ok(AtomicU32 { handle: h }); ok }, Result::Err(e) => { let er: Result<AtomicU32, SyncError> = Result::Err(e); er } } }
+pub fun atomic_u32_from_handle(h: i64) { return AtomicU32 { handle: h } }
+pub fun atomic_u32_close(a: &mut AtomicU32) { let h = (*a).handle; (*a).handle = 0; return raw_close(h) }
+pub fun atomic_u32_load(a: &AtomicU32, order: MemoryOrder) { return res_u32(raw_load((*a).handle, order)) }
+pub fun atomic_u32_store(a: &AtomicU32, val: u32, order: MemoryOrder) { return raw_store((*a).handle, val as u64, order) }
+pub fun atomic_u32_swap(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_swap((*a).handle, val as u64, order)) }
+pub fun atomic_u32_compare_exchange(a: &AtomicU32, expected: u32, desired: u32, succ: MemoryOrder, fail: MemoryOrder) {
+    return match raw_cas((*a).handle, expected as u64, desired as u64, succ, fail) {
+        Result::Ok(c) => { let ok: Result<CasResult<u32>, SyncError> = Result::Ok(CasResult { exchanged: c.exchanged, actual: (c.actual & mask_u32()) as u32 }); ok },
+        Result::Err(e) => { let er: Result<CasResult<u32>, SyncError> = Result::Err(e); er },
+    }
+}
+pub fun atomic_u32_fetch_add(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_rmw((*a).handle, 0, val as u64, order)) }
+pub fun atomic_u32_fetch_sub(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_rmw((*a).handle, 1, val as u64, order)) }
+pub fun atomic_u32_fetch_and(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_rmw((*a).handle, 2, val as u64, order)) }
+pub fun atomic_u32_fetch_or(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_rmw((*a).handle, 3, val as u64, order)) }
+pub fun atomic_u32_fetch_xor(a: &AtomicU32, val: u32, order: MemoryOrder) { return res_u32(raw_rmw((*a).handle, 4, val as u64, order)) }
+
+// --- AtomicI32 (exact 32-bit two's-complement wrapping) ---
+
+pub fun atomic_i32_new(init_val: i32) { return match raw_create((init_val as u32) as u64) { Result::Ok(h) => { let ok: Result<AtomicI32, SyncError> = Result::Ok(AtomicI32 { handle: h }); ok }, Result::Err(e) => { let er: Result<AtomicI32, SyncError> = Result::Err(e); er } } }
+pub fun atomic_i32_from_handle(h: i64) { return AtomicI32 { handle: h } }
+pub fun atomic_i32_close(a: &mut AtomicI32) { let h = (*a).handle; (*a).handle = 0; return raw_close(h) }
+pub fun atomic_i32_load(a: &AtomicI32, order: MemoryOrder) { return res_i32(raw_load((*a).handle, order)) }
+pub fun atomic_i32_store(a: &AtomicI32, val: i32, order: MemoryOrder) { return raw_store((*a).handle, (val as u32) as u64, order) }
+pub fun atomic_i32_swap(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_swap((*a).handle, (val as u32) as u64, order)) }
+pub fun atomic_i32_compare_exchange(a: &AtomicI32, expected: i32, desired: i32, succ: MemoryOrder, fail: MemoryOrder) {
+    return match raw_cas((*a).handle, ((expected as u32) as u64) & mask_u32(), ((desired as u32) as u64) & mask_u32(), succ, fail) {
+        Result::Ok(c) => { let ok: Result<CasResult<i32>, SyncError> = Result::Ok(CasResult { exchanged: c.exchanged, actual: ((c.actual & mask_u32()) as u32) as i32 }); ok },
+        Result::Err(e) => { let er: Result<CasResult<i32>, SyncError> = Result::Err(e); er },
+    }
+}
+pub fun atomic_i32_fetch_add(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_rmw((*a).handle, 0, ((val as u32) as u64) & mask_u32(), order)) }
+pub fun atomic_i32_fetch_sub(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_rmw((*a).handle, 1, ((val as u32) as u64) & mask_u32(), order)) }
+pub fun atomic_i32_fetch_and(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_rmw((*a).handle, 2, ((val as u32) as u64) & mask_u32(), order)) }
+pub fun atomic_i32_fetch_or(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_rmw((*a).handle, 3, ((val as u32) as u64) & mask_u32(), order)) }
+pub fun atomic_i32_fetch_xor(a: &AtomicI32, val: i32, order: MemoryOrder) { return res_i32(raw_rmw((*a).handle, 4, ((val as u32) as u64) & mask_u32(), order)) }
+
+// --- AtomicU64 ---
+
+pub fun atomic_u64_new(init_val: u64) { return match raw_create(init_val) { Result::Ok(h) => { let ok: Result<AtomicU64, SyncError> = Result::Ok(AtomicU64 { handle: h }); ok }, Result::Err(e) => { let er: Result<AtomicU64, SyncError> = Result::Err(e); er } } }
+pub fun atomic_u64_from_handle(h: i64) { return AtomicU64 { handle: h } }
+pub fun atomic_u64_close(a: &mut AtomicU64) { let h = (*a).handle; (*a).handle = 0; return raw_close(h) }
+pub fun atomic_u64_load(a: &AtomicU64, order: MemoryOrder) { return raw_load((*a).handle, order) }
+pub fun atomic_u64_store(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_store((*a).handle, val, order) }
+pub fun atomic_u64_swap(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_swap((*a).handle, val, order) }
+pub fun atomic_u64_compare_exchange(a: &AtomicU64, expected: u64, desired: u64, succ: MemoryOrder, fail: MemoryOrder) { return raw_cas((*a).handle, expected, desired, succ, fail) }
+pub fun atomic_u64_fetch_add(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_rmw((*a).handle, 0, val, order) }
+pub fun atomic_u64_fetch_sub(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_rmw((*a).handle, 1, val, order) }
+pub fun atomic_u64_fetch_and(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_rmw((*a).handle, 2, val, order) }
+pub fun atomic_u64_fetch_or(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_rmw((*a).handle, 3, val, order) }
+pub fun atomic_u64_fetch_xor(a: &AtomicU64, val: u64, order: MemoryOrder) { return raw_rmw((*a).handle, 4, val, order) }
+
+// --- AtomicI64 ---
+
+pub fun atomic_i64_new(init_val: i64) { return match raw_create(init_val as u64) { Result::Ok(h) => { let ok: Result<AtomicI64, SyncError> = Result::Ok(AtomicI64 { handle: h }); ok }, Result::Err(e) => { let er: Result<AtomicI64, SyncError> = Result::Err(e); er } } }
+pub fun atomic_i64_from_handle(h: i64) { return AtomicI64 { handle: h } }
+pub fun atomic_i64_close(a: &mut AtomicI64) { let h = (*a).handle; (*a).handle = 0; return raw_close(h) }
+pub fun atomic_i64_load(a: &AtomicI64, order: MemoryOrder) { return res_i64(raw_load((*a).handle, order)) }
+pub fun atomic_i64_store(a: &AtomicI64, val: i64, order: MemoryOrder) { return raw_store((*a).handle, val as u64, order) }
+pub fun atomic_i64_swap(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_swap((*a).handle, val as u64, order)) }
+pub fun atomic_i64_compare_exchange(a: &AtomicI64, expected: i64, desired: i64, succ: MemoryOrder, fail: MemoryOrder) {
+    return match raw_cas((*a).handle, expected as u64, desired as u64, succ, fail) {
+        Result::Ok(c) => { let ok: Result<CasResult<i64>, SyncError> = Result::Ok(CasResult { exchanged: c.exchanged, actual: c.actual as i64 }); ok },
+        Result::Err(e) => { let er: Result<CasResult<i64>, SyncError> = Result::Err(e); er },
+    }
+}
+pub fun atomic_i64_fetch_add(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_rmw((*a).handle, 0, val as u64, order)) }
+pub fun atomic_i64_fetch_sub(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_rmw((*a).handle, 1, val as u64, order)) }
+pub fun atomic_i64_fetch_and(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_rmw((*a).handle, 2, val as u64, order)) }
+pub fun atomic_i64_fetch_or(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_rmw((*a).handle, 3, val as u64, order)) }
+pub fun atomic_i64_fetch_xor(a: &AtomicI64, val: i64, order: MemoryOrder) { return res_i64(raw_rmw((*a).handle, 4, val as u64, order)) }
+
+// --- Canonical short aliases (AtomicI64) ---
+
+pub fun atomic_load(a: &AtomicI64, order: MemoryOrder) { return atomic_i64_load(a, order) }
+pub fun atomic_store(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_store(a, val, order) }
+pub fun atomic_swap(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_swap(a, val, order) }
+pub fun atomic_compare_exchange(a: &AtomicI64, expected: i64, desired: i64, succ: MemoryOrder, fail: MemoryOrder) { return atomic_i64_compare_exchange(a, expected, desired, succ, fail) }
+pub fun atomic_fetch_add(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_fetch_add(a, val, order) }
+pub fun atomic_fetch_sub(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_fetch_sub(a, val, order) }
+pub fun atomic_fetch_and(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_fetch_and(a, val, order) }
+pub fun atomic_fetch_or(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_fetch_or(a, val, order) }
+pub fun atomic_fetch_xor(a: &AtomicI64, val: i64, order: MemoryOrder) { return atomic_i64_fetch_xor(a, val, order) }

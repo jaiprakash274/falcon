@@ -1,0 +1,304 @@
+// core.array: fixed-capacity stack-backed i32 array (no heap realloc, no GC).
+
+pub struct FixedBuf8 {
+    data: [i32; 8],
+    len: i32,
+    cap: i32,
+}
+
+pub fun buf8_empty() {
+    return FixedBuf8 {
+        data: [0, 0, 0, 0, 0, 0, 0, 0],
+        len: 0,
+        cap: 8,
+    }
+}
+
+pub fun buf8_len(buf: FixedBuf8) {
+    return buf.len
+}
+
+pub fun buf8_capacity(buf: FixedBuf8) {
+    return buf.cap
+}
+
+pub fun buf8_is_empty(buf: FixedBuf8) {
+    return buf.len == 0
+}
+
+pub fun buf8_get(buf: FixedBuf8, idx: i32)
+    requires idx >= 0 && idx < 8
+{
+    assert idx >= 0
+    assert idx < buf.len
+    return buf.data[idx]
+}
+
+pub fun buf8_push(buf: FixedBuf8, val: i32) {
+    let mut out: FixedBuf8 = buf
+    let pos: i32 = out.len
+    if pos >= 0 && pos < 8 && pos < out.cap {
+        out.data[pos] = val
+        out.len = pos + 1
+    }
+    return out
+}
+
+pub fun buf8_pop(buf: FixedBuf8) {
+    let mut out: FixedBuf8 = buf
+    if out.len > 0 {
+        out.len = out.len - 1
+    }
+    return out
+}
+
+// Data-stack-backed dynamic i32 array header matching runtime `falcon_arr_i32_header_t`.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+pub struct DynArrI32 {
+    ptr: i64,
+    len: i64,
+    cap: i64,
+}
+
+extern "C" {
+    fun rt_array_push_i32(hdr: &mut DynArrI32, val: i32) -> i32
+    fun rt_array_pop_i32(hdr: &mut DynArrI32, out: &mut i32) -> i32
+    fun rt_array_grow_i32(hdr: &mut DynArrI32, new_cap: i64) -> i32
+    fun rt_array_get_i32(hdr: &DynArrI32, idx: i64) -> i32
+    fun rt_array_push_bytes(hdr: &mut DynArr<u8>, data: &str) -> i32
+}
+
+pub fun dyn_i32_reserve(arr: DynArrI32, additional: i64) {
+    if additional <= (0 as i64) {
+        return arr
+    }
+    let need = arr.len + additional
+    if need <= arr.cap {
+        return arr
+    }
+    return dyn_i32_grow(arr, need)
+}
+
+pub fun dyn_i32_empty() {
+    return DynArrI32 {
+        ptr: 0,
+        len: 0,
+        cap: 0,
+    }
+}
+
+pub fun dyn_i32_grow(arr: DynArrI32, new_cap: i64) {
+    let mut out: DynArrI32 = arr
+    let _grc: i32 = rt_array_grow_i32(&mut out, new_cap)
+    return out
+}
+
+pub fun dyn_i32_push(arr: DynArrI32, val: i32) {
+    let mut out: DynArrI32 = arr
+    if out.len >= out.cap {
+        let mut next_cap: i64 = out.cap * 2
+        if next_cap < 8 {
+            next_cap = 8
+        }
+        let _grc: i32 = rt_array_grow_i32(&mut out, next_cap)
+    }
+    let _prc: i32 = rt_array_push_i32(&mut out, val)
+    return out
+}
+
+pub fun dyn_i32_get(arr: &DynArrI32, idx: i64) {
+    return rt_array_get_i32(arr, idx)
+}
+
+pub fun dyn_i32_len(arr: &DynArrI32) {
+    return (*arr).len
+}
+
+// Pointer-stable chunked generic dynamic array header matching `falcon_arr_generic_header_t`.
+// Zero GC, zero general-purpose heap allocator, zero reference counting, zero element moves.
+pub struct DynArr<T> {
+    chunks: i64,
+    len: i64,
+    cap: i64,
+    chunk_cnt: i64,
+}
+
+extern "C" {
+    fun dyn_empty<T>() -> DynArr<T>
+    fun dyn_grow<T>(arr: DynArr<T>, new_cap: i64) -> DynArr<T>
+    fun dyn_push<T>(arr: DynArr<T>, val: T) -> DynArr<T>
+    fun dyn_pop<T>(arr: DynArr<T>, out: &mut T) -> DynArr<T>
+    fun dyn_get<T>(arr: &DynArr<T>, idx: i64) -> T
+    fun dyn_set<T>(arr: DynArr<T>, idx: i64, val: T) -> DynArr<T>
+    fun dyn_len<T>(arr: &DynArr<T>) -> i64
+    fun dyn_cap<T>(arr: &DynArr<T>) -> i64
+    fun dyn_is_empty<T>(arr: &DynArr<T>) -> bool
+    fun dyn_copy<T>(src: &DynArr<T>) -> DynArr<T>
+    fun dyn_copy_range<T>(dst: &mut DynArr<T>, dst_off: i64, src: &DynArr<T>, src_off: i64, count: i64) -> i32
+    fun dyn_fill<T>(arr: &mut DynArr<T>, start: i64, count: i64, val: T) -> i32
+    fun dyn_compare<T>(a: &DynArr<T>, b: &DynArr<T>) -> i32
+    fun dyn_reverse_range<T>(arr: &mut DynArr<T>, lo: i64, hi: i64) -> i32
+}
+
+// --- Method-style APIs (user-friendly `.push()`, `.pop()`, `.get()`, `.len()`) ---
+
+impl FixedBuf8 {
+    pub fun push(&mut self, val: i32) {
+        *self = buf8_push(*self, val)
+    }
+
+    pub fun pop(&mut self) {
+        *self = buf8_pop(*self)
+    }
+
+    pub fun len(&self) {
+        return (*self).len
+    }
+
+    pub fun capacity(&self) {
+        return (*self).cap
+    }
+
+    pub fun is_empty(&self) {
+        return (*self).len == 0
+    }
+}
+
+impl DynArrI32 {
+    pub fun push(&mut self, val: i32) {
+        *self = dyn_i32_push(*self, val)
+    }
+
+    pub fun reserve(&mut self, additional: i64) {
+        *self = dyn_i32_reserve(*self, additional)
+    }
+
+    pub fun get(&self, idx: i64) {
+        return dyn_i32_get(self, idx)
+    }
+
+    pub fun len(&self) {
+        return (*self).len
+    }
+
+    pub fun is_empty(&self) {
+        return (*self).len == 0
+    }
+}
+
+impl<T> DynArr<T> {
+    pub fun push(&mut self, val: T) {
+        *self = dyn_push<T>(*self, val)
+    }
+
+    pub fun reserve(&mut self, additional: i64) {
+        if additional > (0 as i64) {
+            let need = dyn_len<T>(self) + additional
+            if need > dyn_cap<T>(self) {
+                *self = dyn_grow<T>(*self, need)
+            }
+        }
+    }
+
+    pub fun pop(&mut self, out: &mut T) {
+        *self = dyn_pop<T>(*self, out)
+    }
+
+    pub fun get(&self, idx: i64) {
+        return dyn_get<T>(self, idx)
+    }
+
+    pub fun set(&mut self, idx: i64, val: T) {
+        *self = dyn_set<T>(*self, idx, val)
+    }
+
+    pub fun len(&self) {
+        return dyn_len<T>(self)
+    }
+
+    pub fun cap(&self) {
+        return dyn_cap<T>(self)
+    }
+
+    pub fun is_empty(&self) {
+        return dyn_is_empty<T>(self)
+    }
+}
+
+// Contiguous data-stack dynamic array header matching `falcon_arr_flat_header_t`.
+// 1-cycle `ptr + idx * stride` addressing, SIMD auto-vectorizable, zero GC, zero RC, zero heap.
+// Note: unlike pointer-stable `DynArr<T>`, growth moves elements to a new contiguous slab
+// (safe because elements are returned by value, never as dangling element references).
+pub struct FlatArr<T> {
+    ptr: i64,
+    len: i64,
+    cap: i64,
+}
+
+extern "C" {
+    fun flat_empty<T>() -> FlatArr<T>
+    fun flat_grow<T>(arr: FlatArr<T>, new_cap: i64) -> FlatArr<T>
+    fun flat_push<T>(arr: FlatArr<T>, val: T) -> FlatArr<T>
+    fun flat_push_mut<T>(arr: &mut FlatArr<T>, val: T)
+    fun flat_pop<T>(arr: FlatArr<T>, out: &mut T) -> FlatArr<T>
+    fun flat_get<T>(arr: &FlatArr<T>, idx: i64) -> T
+    fun flat_get_unchecked<T>(arr: &FlatArr<T>, idx: i64) -> T
+    fun flat_set<T>(arr: FlatArr<T>, idx: i64, val: T) -> FlatArr<T>
+    fun flat_set_mut<T>(arr: &mut FlatArr<T>, idx: i64, val: T)
+    fun flat_set_mut_unchecked<T>(arr: &mut FlatArr<T>, idx: i64, val: T)
+    fun flat_len<T>(arr: &FlatArr<T>) -> i64
+    fun flat_cap<T>(arr: &FlatArr<T>) -> i64
+    fun flat_is_empty<T>(arr: &FlatArr<T>) -> bool
+    fun flat_copy<T>(src: &FlatArr<T>) -> FlatArr<T>
+    fun flat_copy_range<T>(dst: &mut FlatArr<T>, dst_off: i64, src: &FlatArr<T>, src_off: i64, count: i64) -> i32
+    fun flat_fill<T>(arr: &mut FlatArr<T>, start: i64, count: i64, val: T) -> i32
+    fun flat_compare<T>(a: &FlatArr<T>, b: &FlatArr<T>) -> i32
+    fun flat_reverse_range<T>(arr: &mut FlatArr<T>, lo: i64, hi: i64) -> i32
+}
+
+pub fun flat_with_capacity<T>(cap: i64) {
+    let mut a = flat_empty<T>()
+    if cap > (0 as i64) {
+        a = flat_grow<T>(a, cap)
+    }
+    return a
+}
+
+impl<T> FlatArr<T> {
+    pub fun push(&mut self, val: T) {
+        flat_push_mut<T>(self, val)
+    }
+
+    pub fun reserve(&mut self, additional: i64) {
+        if additional > (0 as i64) {
+            let need = flat_len<T>(self) + additional
+            if need > flat_cap<T>(self) {
+                *self = flat_grow<T>(*self, need)
+            }
+        }
+    }
+
+    pub fun pop(&mut self, out: &mut T) {
+        *self = flat_pop<T>(*self, out)
+    }
+
+    pub fun get(&self, idx: i64) {
+        return flat_get<T>(self, idx)
+    }
+
+    pub fun set(&mut self, idx: i64, val: T) {
+        flat_set_mut<T>(self, idx, val)
+    }
+
+    pub fun len(&self) {
+        return flat_len<T>(self)
+    }
+
+    pub fun cap(&self) {
+        return flat_cap<T>(self)
+    }
+
+    pub fun is_empty(&self) {
+        return flat_is_empty<T>(self)
+    }
+}

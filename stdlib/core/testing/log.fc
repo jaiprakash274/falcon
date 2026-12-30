@@ -1,0 +1,229 @@
+// core.log: thread-safe, bounded, newline-safe structured logging to stderr.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Format:
+//   [2026-12-26T12:00:00Z] INFO  [core.test] Test suite started key=val
+//
+// Fast path & safety:
+// - Disabled levels perform one atomic level read and skip timestamping, formatting, and locking.
+// - Output writes in a single mutex-guarded stderr `WriteFile`/`write` call so concurrent
+//   workers never interleave lines.
+// - Logging failures return `Result::Err(LogError)` without terminating the process or recursing.
+// - Hard bounds: 4,096 bytes per formatted log entry, 64 key-value fields.
+import core.datetime
+import core.time
+import core.string
+import core.array
+import core.result
+import core.error
+
+pub const LOG_MAX_MESSAGE_BYTES: i64 = 4096
+pub const LOG_MAX_FIELDS: i64 = 64
+
+extern "C" {
+    fun rt_log_set_level(level: i32) -> i32
+    fun rt_log_get_level() -> i32
+    fun rt_log_write(level: i32, msg: &str) -> i32
+    fun rt_log_flush() -> i32
+}
+
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Off,
+}
+
+pub struct LogField {
+    key: str,
+    value: str,
+}
+
+pub enum LogErrorKind {
+    InvalidLevel,
+    MessageTooLarge,
+    TooManyFields,
+    WriteFailed,
+}
+
+pub struct LogError {
+    kind: LogErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun log_level_code(level: LogLevel) {
+    return match level {
+        LogLevel::Trace => 0,
+        LogLevel::Debug => 1,
+        LogLevel::Info => 2,
+        LogLevel::Warn => 3,
+        LogLevel::Error => 4,
+        LogLevel::Off => 5,
+    }
+}
+
+fun log_level_from_code(code: i32) {
+    if code == 0 { return LogLevel::Trace }
+    if code == 1 { return LogLevel::Debug }
+    if code == 2 { return LogLevel::Info }
+    if code == 3 { return LogLevel::Warn }
+    if code == 4 { return LogLevel::Error }
+    return LogLevel::Off
+}
+
+fun log_level_label(code: i32) {
+    if code == 0 { return "TRACE" }
+    if code == 1 { return "DEBUG" }
+    if code == 2 { return "INFO " }
+    if code == 3 { return "WARN " }
+    return "ERROR"
+}
+
+fun ok_log() {
+    let ok: Result<bool, LogError> = Result::Ok(true);
+    return ok
+}
+
+fun err_log(kind: LogErrorKind, code: i32, msg: str) {
+    let er: Result<bool, LogError> = Result::Err(LogError { kind: kind, code: code, message: msg });
+    return er
+}
+
+pub fun log_set_level(level: LogLevel) {
+    let rc = rt_log_set_level(log_level_code(level));
+    if rc != 0 { return err_log(LogErrorKind::InvalidLevel, err_invalid(), "invalid log level") }
+    return ok_log()
+}
+
+pub fun log_get_level() {
+    return log_level_from_code(rt_log_get_level())
+}
+
+pub fun log_level_enabled(level: LogLevel) {
+    let c = log_level_code(level);
+    if c >= 5 { return false }
+    return c >= rt_log_get_level()
+}
+
+pub fun log_flush() {
+    let rc = rt_log_flush();
+    if rc != 0 { return err_log(LogErrorKind::WriteFailed, err_io(), "log flush failed") }
+    return ok_log()
+}
+
+// Escapes CR/LF so untrusted messages cannot forge extra log lines.
+fun log_sanitize(s: &str) {
+    let n = str_len(s);
+    let mut needs = false;
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b == 10 || b == 13 { needs = true; break }
+        i = i + (1 as i64)
+    }
+    if !needs {
+        return str_slice(s, 0 as i64, n)
+    }
+    let mut out = str_replace(s, &"\r", &"\\r");
+    return str_replace(&out, &"\n", &"\\n")
+}
+
+// Returns plain `i32` so T28 automatic frame checkpoints reclaim every formatted timestamp/line
+// immediately before returning — guaranteeing O(1) constant data-stack usage across millions of logs.
+fun log_emit_inner(lvl: i32, target: &str, msg: &str, fields: &DynArr<LogField>) {
+    let ts = match datetime_now_utc() {
+        Result::Ok(dt) => datetime_format_iso_utc(dt),
+        Result::Err(_) => "0000-00-00T00:00:00Z",
+    };
+    let lbl = log_level_label(lvl);
+    let safe_msg = log_sanitize(msg);
+    let mut line = str_concat(&"[", &ts);
+    line = str_concat(&line, &"] ")
+    line = str_concat(&line, &lbl)
+    if str_len(target) > (0 as i64) {
+        let safe_tgt = log_sanitize(target);
+        line = str_concat(&line, &" [")
+        line = str_concat(&line, &safe_tgt)
+        line = str_concat(&line, &"] ")
+    } else {
+        line = str_concat(&line, &" ")
+    }
+    line = str_concat(&line, &safe_msg)
+    let fcount = dyn_len<LogField>(fields);
+    let mut fi: i64 = 0;
+    while fi < fcount {
+        let f = dyn_get<LogField>(fields, fi);
+        let sk = log_sanitize(&f.key);
+        let sv = log_sanitize(&f.value);
+        line = str_concat(&line, &" ")
+        line = str_concat(&line, &sk)
+        line = str_concat(&line, &"=")
+        line = str_concat(&line, &sv)
+        fi = fi + (1 as i64)
+    }
+    if str_len(&line) > LOG_MAX_MESSAGE_BYTES {
+        return -2
+    }
+    return rt_log_write(lvl, &line)
+}
+
+pub fun log_write_fields(level: LogLevel, target: &str, msg: &str, fields: &DynArr<LogField>) {
+    let lvl = log_level_code(level);
+    if lvl < 0 || lvl > 4 {
+        return err_log(LogErrorKind::InvalidLevel, err_invalid(), "cannot emit log with level OFF")
+    }
+    if lvl < rt_log_get_level() {
+        return ok_log()
+    }
+    if dyn_len<LogField>(fields) > LOG_MAX_FIELDS {
+        return err_log(LogErrorKind::TooManyFields, err_full(), "log entry exceeds 64 fields")
+    }
+    let rc = log_emit_inner(lvl, target, msg, fields);
+    if rc == -2 {
+        return err_log(LogErrorKind::MessageTooLarge, err_full(), "formatted log entry exceeds 4096 bytes")
+    }
+    if rc != 0 {
+        return err_log(LogErrorKind::WriteFailed, err_io(), "failed writing log entry to stderr")
+    }
+    return ok_log()
+}
+
+pub fun log_write(level: LogLevel, target: &str, msg: &str) {
+    let lvl = log_level_code(level);
+    if lvl < 0 || lvl > 4 {
+        return err_log(LogErrorKind::InvalidLevel, err_invalid(), "cannot emit log with level OFF")
+    }
+    if lvl < rt_log_get_level() {
+        return ok_log()
+    }
+    let empty_fields = dyn_empty<LogField>();
+    return log_write_fields(level, target, msg, &empty_fields)
+}
+
+pub fun log_trace(target: &str, msg: &str) {
+    if rt_log_get_level() > 0 { return ok_log() }
+    return log_write(LogLevel::Trace, target, msg)
+}
+
+pub fun log_debug(target: &str, msg: &str) {
+    if rt_log_get_level() > 1 { return ok_log() }
+    return log_write(LogLevel::Debug, target, msg)
+}
+
+pub fun log_info(target: &str, msg: &str) {
+    if rt_log_get_level() > 2 { return ok_log() }
+    return log_write(LogLevel::Info, target, msg)
+}
+
+pub fun log_warn(target: &str, msg: &str) {
+    if rt_log_get_level() > 3 { return ok_log() }
+    return log_write(LogLevel::Warn, target, msg)
+}
+
+pub fun log_error(target: &str, msg: &str) {
+    if rt_log_get_level() > 4 { return ok_log() }
+    return log_write(LogLevel::Error, target, msg)
+}

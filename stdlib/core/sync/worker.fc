@@ -1,0 +1,19 @@
+// core.worker: bounded isolated OS-thread worker runtime ABI (backed by T18/T20).
+// Ownership & lifetime notes:
+// - `rt_worker_receive` dequeues one 64-bit message from worker `id`'s bounded output queue
+//   (returns 0 on success, negative runtime error code when empty or invalid ID).
+// - `rt_worker_stack_alloc` allocates inside worker `id`'s isolated stack only when called
+//   from worker `id` itself or before start; returns null if invalid or running externally.
+//   Allocated storage is reclaimed automatically when the worker is joined or cancelled.
+
+extern "C" {
+    fun rt_worker_create(entry: fun(i32, i64) -> i32, arg: i64) -> i32
+    fun rt_worker_start(id: i32) -> i32
+    fun rt_worker_send(id: i32, msg: i64) -> i32
+    fun rt_worker_receive(id: i32, out: &mut i64) -> i32
+    fun rt_worker_join(id: i32) -> i32
+    fun rt_worker_cancel(id: i32) -> i32
+    fun rt_worker_state(id: i32) -> i32
+    fun rt_worker_active_segments(id: i32) -> i64
+    fun rt_worker_stack_alloc(id: i32, size: i64, align: i64) -> *u8
+}

@@ -1,0 +1,92 @@
+// core.tuple: legacy i32 and generic pair/triple helpers backed by stack-allocated structs.
+
+pub struct PairI32 {
+    first: i32,
+    second: i32,
+}
+
+pub fun pair_i32(first: i32, second: i32) {
+    return PairI32 { first: first, second: second }
+}
+
+pub fun pair_first_i32(p: PairI32) {
+    return p.first
+}
+
+pub fun pair_second_i32(p: PairI32) {
+    return p.second
+}
+
+pub fun pair_swap_i32(p: PairI32) {
+    return PairI32 { first: p.second, second: p.first }
+}
+
+pub fun pair_eq_i32(a: PairI32, b: PairI32) {
+    return a.first == b.first && a.second == b.second
+}
+
+pub struct TripleI32 {
+    first: i32,
+    second: i32,
+    third: i32,
+}
+
+pub fun triple_i32(first: i32, second: i32, third: i32) {
+    return TripleI32 { first: first, second: second, third: third }
+}
+
+pub fun triple_first_i32(t: TripleI32) {
+    return t.first
+}
+
+pub fun triple_second_i32(t: TripleI32) {
+    return t.second
+}
+
+pub fun triple_third_i32(t: TripleI32) {
+    return t.third
+}
+
+// Generic Pair<A, B> and Triple<A, B, C> (monomorphized, zero heap allocation).
+pub struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+pub fun pair_new<A, B>(first: A, second: B) {
+    return Pair<A, B> { first: first, second: second }
+}
+
+pub fun pair_first<A, B>(p: Pair<A, B>) {
+    return p.first
+}
+
+pub fun pair_second<A, B>(p: Pair<A, B>) {
+    return p.second
+}
+
+pub fun pair_swap<A, B>(p: Pair<A, B>) {
+    return Pair<B, A> { first: p.second, second: p.first }
+}
+
+pub struct Triple<A, B, C> {
+    first: A,
+    second: B,
+    third: C,
+}
+
+pub fun triple_new<A, B, C>(first: A, second: B, third: C) {
+    return Triple<A, B, C> { first: first, second: second, third: third }
+}
+
+pub fun triple_first<A, B, C>(t: Triple<A, B, C>) {
+    return t.first
+}
+
+pub fun triple_second<A, B, C>(t: Triple<A, B, C>) {
+    return t.second
+}
+
+pub fun triple_third<A, B, C>(t: Triple<A, B, C>) {
+    return t.third
+}

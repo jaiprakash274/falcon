@@ -1,0 +1,9 @@
+// core.path: stack-backed UTF-8 path joining, normalization, and inspection.
+
+extern "C" {
+    fun path_join(a: &str, b: &str) -> str
+    fun path_normalize(p: &str) -> str
+    fun path_basename(p: &str) -> str
+    fun path_dirname(p: &str) -> str
+    fun path_ext(p: &str) -> str
+}

@@ -1,0 +1,397 @@
+// core.verify: Blood-style finite-state model checker and property-based tester with shrinking.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+// All BFS queues and visited sets live on compiler-managed data stacks (`FlatArr`, `SetI64`).
+
+import core.io
+import core.collections
+import core.array
+import core.assert
+import core.strconv
+
+// --- Finite-State Model Checker (BFS) ---
+
+pub struct VerifyResult {
+    ok: bool,
+    states_explored: i64,
+    transitions_checked: i64,
+    depth_reached: i64,
+    counterexample_state: i64,
+    counterexample_step: i64,
+    truncated: bool,
+}
+
+// Exhaustively explores reachable integer-encoded states using deterministic BFS.
+// - `is_enabled(state, action_idx)` reports whether action `action_idx` (`0..action_count`) applies.
+// - `step(state, action_idx)` returns the successor state.
+// - `check_inv(state)` must hold for every reachable state.
+pub fun verify_state_machine(
+    init_state: i64,
+    max_states: i64,
+    action_count: i64,
+    is_enabled: fun(i64, i64) -> bool,
+    step: fun(i64, i64) -> i64,
+    check_inv: fun(i64) -> bool,
+) {
+    if !check_inv(init_state) {
+        return VerifyResult {
+            ok: false,
+            states_explored: 1,
+            transitions_checked: 0,
+            depth_reached: 0,
+            counterexample_state: init_state,
+            counterexample_step: 0,
+            truncated: false,
+        }
+    }
+
+    let mut queue = flat_with_capacity<i64>(16)
+    let mut depths = flat_with_capacity<i64>(16)
+    let mut visited = set_i64_new()
+    queue.push(init_state)
+    depths.push(0)
+    visited = set_i64_insert(visited, init_state)
+
+    let mut head: i64 = 0
+    let mut explored: i64 = 0
+    let mut transitions: i64 = 0
+    let mut max_depth: i64 = 0
+    let mut truncated = false
+
+    while head < queue.len() {
+        let cur = queue.get(head)
+        let depth = depths.get(head)
+        head += 1
+        explored += 1
+        if depth > max_depth {
+            max_depth = depth
+        }
+
+        for act in 0..action_count {
+            if is_enabled(cur, act) {
+                transitions += 1
+                let next = step(cur, act)
+                if !check_inv(next) {
+                    return VerifyResult {
+                        ok: false,
+                        states_explored: explored,
+                        transitions_checked: transitions,
+                        depth_reached: depth + 1,
+                        counterexample_state: next,
+                        counterexample_step: depth + 1,
+                        truncated: false,
+                    }
+                }
+                if !set_i64_contains(&visited, next) {
+                    if queue.len() >= max_states {
+                        truncated = true
+                    } else {
+                        visited = set_i64_insert(visited, next)
+                        queue.push(next)
+                        depths.push(depth + 1)
+                    }
+                }
+            }
+        }
+    }
+
+    return VerifyResult {
+        ok: true,
+        states_explored: explored,
+        transitions_checked: transitions,
+        depth_reached: max_depth,
+        counterexample_state: 0,
+        counterexample_step: -1,
+        truncated: truncated,
+    }
+}
+
+// Checks a deterministic linear state transition chain up to `max_steps`.
+pub fun verify_bounded_steps(
+    init_state: i64,
+    max_steps: i64,
+    step: fun(i64) -> i64,
+    check_inv: fun(i64) -> bool,
+) {
+    let mut cur = init_state
+    if !check_inv(cur) {
+        return VerifyResult {
+            ok: false,
+            states_explored: 1,
+            transitions_checked: 0,
+            depth_reached: 0,
+            counterexample_state: cur,
+            counterexample_step: 0,
+            truncated: false,
+        }
+    }
+    let mut explored: i64 = 1
+    let mut transitions: i64 = 0
+    for s in 1..=max_steps {
+        cur = step(cur)
+        transitions += 1
+        explored += 1
+        if !check_inv(cur) {
+            return VerifyResult {
+                ok: false,
+                states_explored: explored,
+                transitions_checked: transitions,
+                depth_reached: s,
+                counterexample_state: cur,
+                counterexample_step: s,
+                truncated: false,
+            }
+        }
+    }
+    return VerifyResult {
+        ok: true,
+        states_explored: explored,
+        transitions_checked: transitions,
+        depth_reached: max_steps,
+        counterexample_state: 0,
+        counterexample_step: -1,
+        truncated: false,
+    }
+}
+
+pub fun assert_model_holds(res: &VerifyResult) {
+    let ok = (*res).ok
+    if !ok {
+        let st = (*res).counterexample_state
+        let step = (*res).counterexample_step
+        eprintln("model check failed: counterexample state={st} at step={step}")
+        assert_fail_with(&"verify", &"model invariant violated")
+    }
+}
+
+// --- Deterministic Property-Based Testing with Automatic Input Shrinking ---
+
+pub struct PropResult {
+    ok: bool,
+    cases_run: i64,
+    seed: u64,
+    original_fail: i64,
+    shrunk_fail: i64,
+    shrink_steps: i64,
+}
+
+pub struct PropPairResult {
+    ok: bool,
+    cases_run: i64,
+    seed: u64,
+    original_a: i64,
+    original_b: i64,
+    shrunk_a: i64,
+    shrunk_b: i64,
+    shrink_steps: i64,
+}
+
+// Deterministic SplitMix64 mixing step (reproducible across platforms).
+pub fun prop_rng_next(state: u64) {
+    let mut z: u64 = state + 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    return z ^ (z >> 31)
+}
+
+fun prop_sample_range(raw: u64, lo: i64, hi: i64) {
+    if hi <= lo {
+        return lo
+    }
+    let span: u64 = ((hi - lo) as u64) + 1
+    let off: i64 = (raw % span) as i64
+    return lo + off
+}
+
+fun prop_shrink_toward(bad: i64, target: i64) {
+    let diff = bad - target
+    return target + (diff / 2)
+}
+
+// Generates `trials` deterministic inputs in `[lo, hi]` using `seed`, and on failure
+// automatically shrinks the counterexample toward `0` (or `lo` if `0` is outside `[lo, hi]`).
+pub fun prop_check_i64(
+    lo: i64,
+    hi: i64,
+    trials: i64,
+    seed: u64,
+    predicate: fun(i64) -> bool,
+) {
+    let mut rng: u64 = seed
+    let target: i64 = if lo <= 0 && hi >= 0 { 0 } else { lo }
+    let mut t: i64 = 0
+    while t < trials {
+        rng = prop_rng_next(rng)
+        let candidate = prop_sample_range(rng, lo, hi)
+        if !predicate(candidate) {
+            let mut best = candidate
+            let mut steps: i64 = 0
+            // Binary-search shrink toward `target`.
+            let mut low = target
+            let mut high = best
+            let mut iter: i64 = 0
+            while iter < 64 && low != high {
+                iter += 1
+                let mid = prop_shrink_toward(high, low)
+                if mid == high || mid == low {
+                    break
+                }
+                if !predicate(mid) {
+                    high = mid
+                    best = mid
+                    steps += 1
+                } else {
+                    low = mid
+                }
+            }
+            // Final single-step polish toward `target`.
+            if best > target && !predicate(best - 1) {
+                while best > target && !predicate(best - 1) {
+                    best -= 1
+                    steps += 1
+                }
+            } else if best < target && !predicate(best + 1) {
+                while best < target && !predicate(best + 1) {
+                    best += 1
+                    steps += 1
+                }
+            }
+            if !predicate(target) && best != target {
+                best = target
+                steps += 1
+            }
+            return PropResult {
+                ok: false,
+                cases_run: t + 1,
+                seed: seed,
+                original_fail: candidate,
+                shrunk_fail: best,
+                shrink_steps: steps,
+            }
+        }
+        t += 1
+    }
+    return PropResult {
+        ok: true,
+        cases_run: trials,
+        seed: seed,
+        original_fail: 0,
+        shrunk_fail: 0,
+        shrink_steps: 0,
+    }
+}
+
+// Tests a two-argument predicate over `[lo, hi] x [lo, hi]` with independent shrinking of both inputs.
+pub fun prop_check_pair_i64(
+    lo: i64,
+    hi: i64,
+    trials: i64,
+    seed: u64,
+    predicate: fun(i64, i64) -> bool,
+) {
+    let mut rng: u64 = seed
+    let target: i64 = if lo <= 0 && hi >= 0 { 0 } else { lo }
+    let mut t: i64 = 0
+    while t < trials {
+        rng = prop_rng_next(rng)
+        let ca = prop_sample_range(rng, lo, hi)
+        rng = prop_rng_next(rng)
+        let cb = prop_sample_range(rng, lo, hi)
+        if !predicate(ca, cb) {
+            let mut ba = ca
+            let mut bb = cb
+            let mut steps: i64 = 0
+
+            // Shrink first coordinate.
+            let mut la = target
+            let mut ha = ba
+            let mut i1: i64 = 0
+            while i1 < 64 && la != ha {
+                i1 += 1
+                let mid = prop_shrink_toward(ha, la)
+                if mid == ha || mid == la { break }
+                if !predicate(mid, bb) {
+                    ha = mid
+                    ba = mid
+                    steps += 1
+                } else {
+                    la = mid
+                }
+            }
+            if !predicate(target, bb) && ba != target {
+                ba = target
+                steps += 1
+            }
+
+            // Shrink second coordinate.
+            let mut lb = target
+            let mut hb = bb
+            let mut i2: i64 = 0
+            while i2 < 64 && lb != hb {
+                i2 += 1
+                let mid = prop_shrink_toward(hb, lb)
+                if mid == hb || mid == lb { break }
+                if !predicate(ba, mid) {
+                    hb = mid
+                    bb = mid
+                    steps += 1
+                } else {
+                    lb = mid
+                }
+            }
+            if !predicate(ba, target) && bb != target {
+                bb = target
+                steps += 1
+            }
+
+            return PropPairResult {
+                ok: false,
+                cases_run: t + 1,
+                seed: seed,
+                original_a: ca,
+                original_b: cb,
+                shrunk_a: ba,
+                shrunk_b: bb,
+                shrink_steps: steps,
+            }
+        }
+        t += 1
+    }
+    return PropPairResult {
+        ok: true,
+        cases_run: trials,
+        seed: seed,
+        original_a: 0,
+        original_b: 0,
+        shrunk_a: 0,
+        shrunk_b: 0,
+        shrink_steps: 0,
+    }
+}
+
+pub fun assert_prop_holds(res: &PropResult) {
+    let ok = (*res).ok
+    if !ok {
+        let seed = (*res).seed
+        let cases = (*res).cases_run
+        let orig = (*res).original_fail
+        let shrunk = (*res).shrunk_fail
+        let steps = (*res).shrink_steps
+        eprintln("property failed (seed={seed}, cases={cases}): original={orig} shrunk={shrunk} ({steps} steps)")
+        assert_fail_with(&"prop", &"property check violated")
+    }
+}
+
+pub fun assert_prop_pair_holds(res: &PropPairResult) {
+    let ok = (*res).ok
+    if !ok {
+        let seed = (*res).seed
+        let cases = (*res).cases_run
+        let oa = (*res).original_a
+        let ob = (*res).original_b
+        let sa = (*res).shrunk_a
+        let sb = (*res).shrunk_b
+        let steps = (*res).shrink_steps
+        eprintln("property pair failed (seed={seed}, cases={cases}): original=({oa}, {ob}) shrunk=({sa}, {sb}) ({steps} steps)")
+        assert_fail_with(&"prop", &"property pair check violated")
+    }
+}

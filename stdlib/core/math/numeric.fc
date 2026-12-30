@@ -1,0 +1,239 @@
+// core.numeric: min, max, abs, clamp, constants, checked arithmetic, and bitwise helpers.
+
+pub const I32_MAX: i32 = 2147483647
+pub const I32_MIN: i32 = -2147483648
+pub const I64_MAX: i64 = 9223372036854775807
+pub const I64_MIN: i64 = -9223372036854775808
+
+pub fun min_i32(a: i32, b: i32) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun max_i32(a: i32, b: i32) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun abs_i32(x: i32) {
+    if x < 0 {
+        return 0 - x
+    }
+    return x
+}
+
+pub fun clamp_i32(x: i32, lo: i32, hi: i32) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun is_even_i32(x: i32) {
+    return (x % 2) == 0
+}
+
+pub fun is_odd_i32(x: i32) {
+    return (x % 2) != 0
+}
+
+pub fun min_i64(a: i64, b: i64) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun max_i64(a: i64, b: i64) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun abs_i64(x: i64) {
+    if x < 0 {
+        return 0 - x
+    }
+    return x
+}
+
+pub fun clamp_i64(x: i64, lo: i64, hi: i64) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun checked_add_ok_i32(a: i32, b: i32) {
+    let sum: i64 = (a as i64) + (b as i64)
+    return sum >= -2147483648 && sum <= 2147483647
+}
+
+pub fun checked_sub_ok_i32(a: i32, b: i32) {
+    let diff: i64 = (a as i64) - (b as i64)
+    return diff >= -2147483648 && diff <= 2147483647
+}
+
+pub fun checked_mul_ok_i32(a: i32, b: i32) {
+    let prod: i64 = (a as i64) * (b as i64)
+    return prod >= -2147483648 && prod <= 2147483647
+}
+
+pub fun checked_add_ok_i64(a: i64, b: i64) {
+    let min_v: i64 = (-9223372036854775807) - 1
+    if b > 0 {
+        return a <= I64_MAX - b
+    }
+    if b < 0 {
+        return a >= min_v - b
+    }
+    return true
+}
+
+pub fun checked_sub_ok_i64(a: i64, b: i64) {
+    let min_v: i64 = (-9223372036854775807) - 1
+    if b < 0 {
+        return a <= I64_MAX + b
+    }
+    if b > 0 {
+        return a >= min_v + b
+    }
+    return true
+}
+
+pub fun checked_mul_ok_i64(a: i64, b: i64) {
+    if a == 0 || b == 0 {
+        return true
+    }
+    let min_v: i64 = (-9223372036854775807) - 1
+    if (a == -1 && b == min_v) || (b == -1 && a == min_v) {
+        return false
+    }
+    if a > 0 {
+        if b > 0 {
+            return a <= I64_MAX / b
+        }
+        return b >= min_v / a
+    }
+    if b > 0 {
+        return a >= min_v / b
+    }
+    return a >= I64_MAX / b
+}
+
+pub fun min_u32(a: u32, b: u32) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun max_u32(a: u32, b: u32) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun clamp_u32(x: u32, lo: u32, hi: u32) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun min_u64(a: u64, b: u64) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun max_u64(a: u64, b: u64) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun clamp_u64(x: u64, lo: u64, hi: u64) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun min_f32(a: f32, b: f32) {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fun max_f32(a: f32, b: f32) {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fun abs_f32(x: f32) {
+    if x < 0.0 as f32 {
+        return (0.0 as f32) - x
+    }
+    return x
+}
+
+pub fun clamp_f32(x: f32, lo: f32, hi: f32) {
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    return x
+}
+
+pub fun bit_and_i64(a: i64, b: i64) {
+    return a & b
+}
+
+pub fun bit_or_i64(a: i64, b: i64) {
+    return a | b
+}
+
+pub fun bit_xor_i64(a: i64, b: i64) {
+    return a ^ b
+}
+
+pub fun bit_shl_i64(a: i64, shift: i64) {
+    return a << shift
+}
+
+pub fun bit_shr_i64(a: i64, shift: i64) {
+    return a >> shift
+}
+
+pub fun is_power_of_two_u64(x: u64) {
+    if x == (0 as u64) {
+        return false
+    }
+    return (x & (x - (1 as u64))) == (0 as u64)
+}

@@ -1,0 +1,51 @@
+// core.convert: explicit primitive conversion helpers.
+
+pub fun bool_to_i32(b: bool) {
+    if b {
+        return 1
+    }
+    return 0
+}
+
+pub fun bool_to_i64(b: bool) {
+    if b {
+        return 1 as i64
+    }
+    return 0 as i64
+}
+
+pub fun i32_to_bool(x: i32) {
+    return x != 0
+}
+
+pub fun i32_to_i64(x: i32) {
+    return x as i64
+}
+
+pub fun i64_to_i32(x: i64) {
+    return x as i32
+}
+
+pub fun i32_to_u64(x: i32) {
+    return x as u64
+}
+
+pub fun i64_fits_i32(x: i64) {
+    return x >= -2147483648 && x <= 2147483647
+}
+
+pub fun i32_to_f64(x: i32) {
+    return x as f64
+}
+
+pub fun i64_to_f64(x: i64) {
+    return x as f64
+}
+
+pub fun f64_to_i32(x: f64) {
+    return x as i32
+}
+
+pub fun f64_to_i64(x: f64) {
+    return x as i64
+}

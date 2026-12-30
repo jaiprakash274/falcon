@@ -1,0 +1,1502 @@
+// core.algo: generic searching, sorting, transformations, partitioning, and deduplication
+// over Falcon's stack-backed `DynArr<T>`.
+//
+// Memory & safety model:
+// - Zero GC, zero general-purpose heap allocator, zero reference counting.
+// - All mutating algorithms accept `DynArr<T>` by value and return the updated `DynArr<T>` header,
+//   mutating chunk slabs directly on Falcon's compiler-managed data stack.
+// - Searching/query algorithms borrow `&DynArr<T>` without copying elements.
+//
+// Complexity summary:
+// - `algo_contains*`, `algo_find*`, `algo_is_sorted*`, `algo_min*`, `algo_max*`, `algo_fill`,
+//   `algo_copy`, `algo_clone_from`, `algo_sum_*`, `algo_product_*`: O(n) time, O(1) extra space
+//   (O(n) for `algo_copy`/`algo_clone_from` output).
+// - `algo_binary_search*`, `algo_lower_bound*`, `algo_upper_bound*`, `algo_partition_point`:
+//   O(log n) time, O(1) space; require sorted/partitioned input; overflow-safe midpoint.
+// - `algo_reverse`, `algo_rotate_left`, `algo_rotate_right`, `algo_dedup*`: O(n) time, O(1) space.
+// - `algo_sort_unstable*`: Introsort (median-of-three quicksort + insertion sort <= 16 +
+//   heapsort fallback at depth `2 * floor(log2(n))`). Unstable, O(n log n) worst-case time,
+//   O(log n) recursion stack, O(1) auxiliary element space.
+// - `algo_sort*`: Stable merge sort (insertion sort <= 24, skips already-ordered merges).
+//   Uses a bounded data-stack scratch buffer when `n <= ALGO_STABLE_SCRATCH_CAP` (16384) for
+//   O(n log n) worst-case time; above that cap falls back to in-place rotation merge sort
+//   (O(1) extra space, O(n log^2 n) worst-case time, still 100% stable, zero heap).
+// - `algo_partition`: In-place Lomuto partition — O(n) time, O(1) space; preserves relative order
+//   of elements matching `pred`.
+// - `algo_stable_partition`: Divide-and-conquer rotation partition — O(n log n) time, O(1) space;
+//   preserves relative order of both `true` and `false` partitions.
+import core.option
+import core.result
+import core.array
+import core.numeric
+import core.error
+import core.char
+
+extern "C" {
+    fun select_unpred_i64(cond: bool, a: i64, b: i64) -> i64
+}
+
+pub const ALGO_STABLE_SCRATCH_CAP: i64 = 16384
+
+// --- Total Equality & Ordering Traits (for Copy scalar types) ---
+// Floating-point (`f32`/`f64`) values are intentionally handled via `*_by` comparators because
+// IEEE-754 `NaN` violates total ordering.
+
+pub trait Eq {
+    fun eq(self, other: Self) -> bool
+}
+
+pub trait Ord {
+    fun cmp(self, other: Self) -> i32
+}
+
+impl Eq for i8 { fun eq(self, other: i8) { return self == other } }
+impl Eq for i16 { fun eq(self, other: i16) { return self == other } }
+impl Eq for i32 { fun eq(self, other: i32) { return self == other } }
+impl Eq for i64 { fun eq(self, other: i64) { return self == other } }
+impl Eq for u8 { fun eq(self, other: u8) { return self == other } }
+impl Eq for u16 { fun eq(self, other: u16) { return self == other } }
+impl Eq for u32 { fun eq(self, other: u32) { return self == other } }
+impl Eq for u64 { fun eq(self, other: u64) { return self == other } }
+impl Eq for bool { fun eq(self, other: bool) { return self == other } }
+impl Eq for Char { fun eq(self, other: Char) { return self.value == other.value } }
+
+fun ord_cmp_i8(a: i8, b: i8) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_i16(a: i16, b: i16) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_i32(a: i32, b: i32) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_i64(a: i64, b: i64) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_u8(a: u8, b: u8) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_u16(a: u16, b: u16) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_u32(a: u32, b: u32) { if a < b { return -1 } if a > b { return 1 } return 0 }
+fun ord_cmp_u64(a: u64, b: u64) { if a < b { return -1 } if a > b { return 1 } return 0 }
+
+impl Ord for i8 { fun cmp(self, other: i8) { return ord_cmp_i8(self, other) } }
+impl Ord for i16 { fun cmp(self, other: i16) { return ord_cmp_i16(self, other) } }
+impl Ord for i32 { fun cmp(self, other: i32) { return ord_cmp_i32(self, other) } }
+impl Ord for i64 { fun cmp(self, other: i64) { return ord_cmp_i64(self, other) } }
+impl Ord for u8 { fun cmp(self, other: u8) { return ord_cmp_u8(self, other) } }
+impl Ord for u16 { fun cmp(self, other: u16) { return ord_cmp_u16(self, other) } }
+impl Ord for u32 { fun cmp(self, other: u32) { return ord_cmp_u32(self, other) } }
+impl Ord for u64 { fun cmp(self, other: u64) { return ord_cmp_u64(self, other) } }
+impl Ord for bool {
+    fun cmp(self, other: bool) {
+        if self == other { return 0 }
+        if !self { return -1 }
+        return 1
+    }
+}
+impl Ord for Char { fun cmp(self, other: Char) { return ord_cmp_u32(self.value, other.value) } }
+
+// --- Internal Range Helpers ---
+
+fun algo_swap_unchecked<T>(arr: DynArr<T>, i: i64, j: i64) {
+    if i == j {
+        return arr
+    }
+    let a = dyn_get<T>(&arr, i);
+    let b = dyn_get<T>(&arr, j);
+    let mut out = dyn_set<T>(arr, i, b);
+    out = dyn_set<T>(out, j, a)
+    return out
+}
+
+// Reverses elements in half-open index range `[lo, hi)` using bulk chunk-span swaps.
+fun algo_reverse_range<T>(arr: DynArr<T>, lo: i64, hi: i64) {
+    let mut out = arr;
+    if (hi - lo) > (1 as i64) {
+        let _rc = dyn_reverse_range<T>(&mut out, lo, hi);
+    }
+    return out
+}
+
+// Rotates half-open range `[lo, hi)` left so index `mid` moves to `lo`.
+fun algo_rotate_range<T>(arr: DynArr<T>, lo: i64, mid: i64, hi: i64) {
+    if mid <= lo || mid >= hi {
+        return arr
+    }
+    let mut out = algo_reverse_range<T>(arr, lo, mid);
+    out = algo_reverse_range<T>(out, mid, hi)
+    return algo_reverse_range<T>(out, lo, hi)
+}
+
+fun algo_floor_log2(n: i64) {
+    let mut x = n;
+    let mut bits: i64 = 0;
+    while x > (1 as i64) {
+        x = x >> (1 as i64)
+        bits = bits + (1 as i64)
+    }
+    return bits
+}
+
+// --- Searching (non-mutating, borrows `&DynArr<T>`) ---
+
+pub fun algo_contains_by<T>(arr: &DynArr<T>, target: T, eq: fun(T, T) -> bool) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        if eq(dyn_get<T>(arr, i), target) {
+            return true
+        }
+        i = i + (1 as i64)
+    }
+    return false
+}
+
+pub fun algo_contains<T: Eq>(arr: &DynArr<T>, target: T) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        if dyn_get<T>(arr, i).eq(target) {
+            return true
+        }
+        i = i + (1 as i64)
+    }
+    return false
+}
+
+pub fun algo_find_by<T>(arr: &DynArr<T>, pred: fun(T) -> bool) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        if pred(dyn_get<T>(arr, i)) {
+            return Option::Some(i)
+        }
+        i = i + (1 as i64)
+    }
+    return Option::None
+}
+
+pub fun algo_find<T: Eq>(arr: &DynArr<T>, target: T) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 0;
+    while i < n {
+        if dyn_get<T>(arr, i).eq(target) {
+            return Option::Some(i)
+        }
+        i = i + (1 as i64)
+    }
+    return Option::None
+}
+
+// Returns first index `i` in `[0, n]` where `arr[i] >= target`. Requires sorted input.
+pub fun algo_lower_bound_by<T>(arr: &DynArr<T>, target: T, cmp: fun(T, T) -> i32) {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = dyn_len<T>(arr);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> (1 as i64));
+        if cmp(dyn_get<T>(arr, mid), target) < 0 {
+            lo = mid + (1 as i64)
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+pub fun algo_lower_bound<T: Ord>(arr: &DynArr<T>, target: T) {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = dyn_len<T>(arr);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> (1 as i64));
+        if dyn_get<T>(arr, mid).cmp(target) < 0 {
+            lo = mid + (1 as i64)
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// Returns first index `i` in `[0, n]` where `arr[i] > target`. Requires sorted input.
+pub fun algo_upper_bound_by<T>(arr: &DynArr<T>, target: T, cmp: fun(T, T) -> i32) {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = dyn_len<T>(arr);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> (1 as i64));
+        if cmp(dyn_get<T>(arr, mid), target) <= 0 {
+            lo = mid + (1 as i64)
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+pub fun algo_upper_bound<T: Ord>(arr: &DynArr<T>, target: T) {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = dyn_len<T>(arr);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> (1 as i64));
+        if dyn_get<T>(arr, mid).cmp(target) <= 0 {
+            lo = mid + (1 as i64)
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// Hybrid binary search: early-exit for small arrays (<= 64), branchless cmov-style for larger.
+// Returns `Result::Ok(index)` if found, or `Result::Err(insert_index)` if absent.
+pub fun algo_binary_search_by<T>(arr: &DynArr<T>, target: T, cmp: fun(T, T) -> i32) {
+    let total = dyn_len<T>(arr)
+    if total == (0 as i64) { return Result::Err(0 as i64) }
+    if total <= (64 as i64) {
+        let mut lo: i64 = 0
+        let mut hi: i64 = total
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> (1 as i64))
+            let c = cmp(dyn_get<T>(arr, mid), target)
+            if c < 0 { lo = mid + (1 as i64) } else if c > 0 { hi = mid } else { return Result::Ok(mid) }
+        }
+        return Result::Err(lo)
+    }
+    let mut size = total
+    let mut base: i64 = 0
+    while size > (1 as i64) {
+        let half = size >> (1 as i64)
+        let mid = base + half
+        if cmp(dyn_get<T>(arr, mid), target) <= 0 { base = mid }
+        size = size - half
+    }
+    let c = cmp(dyn_get<T>(arr, base), target)
+    if c == 0 { return Result::Ok(base) }
+    if c < 0 { return Result::Err(base + (1 as i64)) }
+    return Result::Err(base)
+}
+
+pub fun algo_binary_search<T: Ord>(arr: &DynArr<T>, target: T) {
+    let total = dyn_len<T>(arr)
+    if total == (0 as i64) { return Result::Err(0 as i64) }
+    if total <= (64 as i64) {
+        let mut lo: i64 = 0
+        let mut hi: i64 = total
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> (1 as i64))
+            let c = dyn_get<T>(arr, mid).cmp(target)
+            if c < 0 { lo = mid + (1 as i64) } else if c > 0 { hi = mid } else { return Result::Ok(mid) }
+        }
+        return Result::Err(lo)
+    }
+    let mut size = total
+    let mut base: i64 = 0
+    while size > (1 as i64) {
+        let half = size >> (1 as i64)
+        let mid = base + half
+        if dyn_get<T>(arr, mid).cmp(target) <= 0 { base = mid }
+        size = size - half
+    }
+    let c = dyn_get<T>(arr, base).cmp(target)
+    if c == 0 { return Result::Ok(base) }
+    if c < 0 { return Result::Err(base + (1 as i64)) }
+    return Result::Err(base)
+}
+
+// Returns the first index `i` where `pred(arr[i])` is `false`.
+// Assumes `arr` is partitioned with all `true` elements preceding all `false` elements.
+pub fun algo_partition_point<T>(arr: &DynArr<T>, pred: fun(T) -> bool) {
+    let mut lo: i64 = 0;
+    let mut hi: i64 = dyn_len<T>(arr);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> (1 as i64));
+        if pred(dyn_get<T>(arr, mid)) {
+            lo = mid + (1 as i64)
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+// --- Ordering Checks ---
+
+pub fun algo_is_sorted_by<T>(arr: &DynArr<T>, cmp: fun(T, T) -> i32) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 1;
+    while i < n {
+        if cmp(dyn_get<T>(arr, i - (1 as i64)), dyn_get<T>(arr, i)) > 0 {
+            return false
+        }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+pub fun algo_is_sorted<T: Ord>(arr: &DynArr<T>) {
+    let n = dyn_len<T>(arr);
+    let mut i: i64 = 1;
+    while i < n {
+        if dyn_get<T>(arr, i - (1 as i64)).cmp(dyn_get<T>(arr, i)) > 0 {
+            return false
+        }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+// --- Reordering (in-place over DynArr<T> chunks) ---
+
+pub fun algo_reverse<T>(arr: DynArr<T>) {
+    let n = dyn_len<T>(&arr);
+    return algo_reverse_range<T>(arr, 0 as i64, n)
+}
+
+pub fun algo_rotate_left<T>(arr: DynArr<T>, k: i64) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let mut shift = k % n;
+    if shift < (0 as i64) {
+        shift = shift + n
+    }
+    if shift == (0 as i64) {
+        return arr
+    }
+    return algo_rotate_range<T>(arr, 0 as i64, shift, n)
+}
+
+pub fun algo_rotate_right<T>(arr: DynArr<T>, k: i64) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let mut shift = k % n;
+    if shift < (0 as i64) {
+        shift = shift + n
+    }
+    if shift == (0 as i64) {
+        return arr
+    }
+    return algo_rotate_range<T>(arr, 0 as i64, n - shift, n)
+}
+
+// --- Sorting Internals ---
+
+fun insertion_sort_range_by<T>(arr: DynArr<T>, lo: i64, hi: i64, cmp: fun(T, T) -> i32) {
+    let mut out = arr;
+    let mut i = lo + (1 as i64);
+    while i < hi {
+        let key = dyn_get<T>(&out, i);
+        let mut j = i;
+        while j > lo {
+            let prev = dyn_get<T>(&out, j - (1 as i64));
+            if cmp(prev, key) <= 0 {
+                break
+            }
+            out = dyn_set<T>(out, j, prev)
+            j = j - (1 as i64)
+        }
+        out = dyn_set<T>(out, j, key)
+        i = i + (1 as i64)
+    }
+    return out
+}
+
+fun sift_down_by<T>(arr: DynArr<T>, lo: i64, count: i64, root_off: i64, cmp: fun(T, T) -> i32) {
+    let mut out = arr;
+    let mut root = root_off;
+    while true {
+        let left = (root * (2 as i64)) + (1 as i64);
+        if left >= count {
+            break
+        }
+        let mut largest = root;
+        if cmp(dyn_get<T>(&out, lo + largest), dyn_get<T>(&out, lo + left)) < 0 {
+            largest = left
+        }
+        let right = left + (1 as i64);
+        if right < count {
+            if cmp(dyn_get<T>(&out, lo + largest), dyn_get<T>(&out, lo + right)) < 0 {
+                largest = right
+            }
+        }
+        if largest == root {
+            break
+        }
+        out = algo_swap_unchecked<T>(out, lo + root, lo + largest)
+        root = largest
+    }
+    return out
+}
+
+fun heapsort_range_by<T>(arr: DynArr<T>, lo: i64, hi: i64, cmp: fun(T, T) -> i32) {
+    let count = hi - lo;
+    if count <= (1 as i64) {
+        return arr
+    }
+    let mut out = arr;
+    let mut start = (count / (2 as i64)) - (1 as i64);
+    while start >= (0 as i64) {
+        out = sift_down_by<T>(out, lo, count, start, cmp)
+        start = start - (1 as i64)
+    }
+    let mut end = count - (1 as i64);
+    while end > (0 as i64) {
+        out = algo_swap_unchecked<T>(out, lo, lo + end)
+        out = sift_down_by<T>(out, lo, end, 0 as i64, cmp)
+        end = end - (1 as i64)
+    }
+    return out
+}
+
+fun median3_pivot_by<T>(arr: DynArr<T>, lo: i64, mid: i64, hi_last: i64, cmp: fun(T, T) -> i32) {
+    let mut out = arr;
+    if cmp(dyn_get<T>(&out, mid), dyn_get<T>(&out, lo)) < 0 {
+        out = algo_swap_unchecked<T>(out, lo, mid)
+    }
+    if cmp(dyn_get<T>(&out, hi_last), dyn_get<T>(&out, lo)) < 0 {
+        out = algo_swap_unchecked<T>(out, lo, hi_last)
+    }
+    if cmp(dyn_get<T>(&out, mid), dyn_get<T>(&out, hi_last)) < 0 {
+        out = algo_swap_unchecked<T>(out, mid, hi_last)
+    }
+    return out
+}
+
+// Introsort: median-of-three Hoare quicksort + heapsort fallback + insertion sort for <= 16.
+fun introsort_range_by<T>(arr: DynArr<T>, lo: i64, hi: i64, depth: i64, cmp: fun(T, T) -> i32) {
+    let mut out = arr;
+    let mut l = lo;
+    let mut r = hi;
+    let mut d = depth;
+    while (r - l) > (16 as i64) {
+        if d <= (0 as i64) {
+            return heapsort_range_by<T>(out, l, r, cmp)
+        }
+        d = d - (1 as i64)
+        let mid = l + ((r - l) / (2 as i64));
+        let last = r - (1 as i64);
+        out = median3_pivot_by<T>(out, l, mid, last, cmp)
+        let pivot = dyn_get<T>(&out, last);
+        let mut i = l;
+        let mut j = last - (1 as i64);
+        while true {
+            while i < last {
+                if cmp(dyn_get<T>(&out, i), pivot) >= 0 {
+                    break
+                }
+                i = i + (1 as i64)
+            }
+            while j > l {
+                if cmp(dyn_get<T>(&out, j), pivot) <= 0 {
+                    break
+                }
+                j = j - (1 as i64)
+            }
+            if i >= j {
+                break
+            }
+            out = algo_swap_unchecked<T>(out, i, j)
+            i = i + (1 as i64)
+            j = j - (1 as i64)
+        }
+        out = algo_swap_unchecked<T>(out, i, last)
+        // Recurse on smaller side to bound call stack depth to O(log n).
+        if (i - l) < (r - (i + (1 as i64))) {
+            out = introsort_range_by<T>(out, l, i, d, cmp)
+            l = i + (1 as i64)
+        } else {
+            out = introsort_range_by<T>(out, i + (1 as i64), r, d, cmp)
+            r = i
+        }
+    }
+    return insertion_sort_range_by<T>(out, l, r, cmp)
+}
+
+fun lower_bound_sub_by<T>(arr: &DynArr<T>, lo: i64, hi: i64, target: T, cmp: fun(T, T) -> i32) {
+    let mut l = lo;
+    let mut h = hi;
+    while l < h {
+        let mid = l + ((h - l) / (2 as i64));
+        if cmp(dyn_get<T>(arr, mid), target) < 0 {
+            l = mid + (1 as i64)
+        } else {
+            h = mid
+        }
+    }
+    return l
+}
+
+fun upper_bound_sub_by<T>(arr: &DynArr<T>, lo: i64, hi: i64, target: T, cmp: fun(T, T) -> i32) {
+    let mut l = lo;
+    let mut h = hi;
+    while l < h {
+        let mid = l + ((h - l) / (2 as i64));
+        if cmp(dyn_get<T>(arr, mid), target) <= 0 {
+            l = mid + (1 as i64)
+        } else {
+            h = mid
+        }
+    }
+    return l
+}
+
+// In-place stable merge of sorted `[lo, mid)` and `[mid, hi)` using rotations (O(1) extra space).
+fun merge_in_place_by<T>(arr: DynArr<T>, lo: i64, mid: i64, hi: i64, cmp: fun(T, T) -> i32) {
+    let len1 = mid - lo;
+    let len2 = hi - mid;
+    if len1 <= (0 as i64) || len2 <= (0 as i64) {
+        return arr
+    }
+    if cmp(dyn_get<T>(&arr, mid - (1 as i64)), dyn_get<T>(&arr, mid)) <= 0 {
+        return arr
+    }
+    if (hi - lo) <= (24 as i64) {
+        return insertion_sort_range_by<T>(arr, lo, hi, cmp)
+    }
+    let mut first_cut = lo;
+    let mut second_cut = mid;
+    if len1 > len2 {
+        first_cut = lo + (len1 / (2 as i64))
+        second_cut = lower_bound_sub_by<T>(&arr, mid, hi, dyn_get<T>(&arr, first_cut), cmp)
+    } else {
+        second_cut = mid + (len2 / (2 as i64))
+        first_cut = upper_bound_sub_by<T>(&arr, lo, mid, dyn_get<T>(&arr, second_cut), cmp)
+    }
+    let mut out = algo_rotate_range<T>(arr, first_cut, mid, second_cut);
+    let new_mid = first_cut + (second_cut - mid);
+    out = merge_in_place_by<T>(out, lo, first_cut, new_mid, cmp)
+    return merge_in_place_by<T>(out, new_mid, second_cut, hi, cmp)
+}
+
+fun merge_sort_inplace_range_by<T>(arr: DynArr<T>, lo: i64, hi: i64, cmp: fun(T, T) -> i32) {
+    if (hi - lo) <= (24 as i64) {
+        return insertion_sort_range_by<T>(arr, lo, hi, cmp)
+    }
+    let mid = lo + ((hi - lo) / (2 as i64));
+    let mut out = merge_sort_inplace_range_by<T>(arr, lo, mid, cmp);
+    out = merge_sort_inplace_range_by<T>(out, mid, hi, cmp)
+    return merge_in_place_by<T>(out, lo, mid, hi, cmp)
+}
+
+struct MergePair<T> {
+    data: DynArr<T>,
+    scratch: DynArr<T>,
+}
+
+// Stable top-down merge sort using a single bounded data-stack scratch buffer.
+fun merge_sort_buffered_range_by<T>(mp: MergePair<T>, lo: i64, hi: i64, cmp: fun(T, T) -> i32) {
+    if (hi - lo) <= (24 as i64) {
+        let d = insertion_sort_range_by<T>(mp.data, lo, hi, cmp);
+        return MergePair<T> { data: d, scratch: mp.scratch }
+    }
+    let mid = lo + ((hi - lo) / (2 as i64));
+    let mut cur = merge_sort_buffered_range_by<T>(mp, lo, mid, cmp);
+    cur = merge_sort_buffered_range_by<T>(cur, mid, hi, cmp)
+    if cmp(dyn_get<T>(&cur.data, mid - (1 as i64)), dyn_get<T>(&cur.data, mid)) <= 0 {
+        return cur
+    }
+    let mut d = cur.data;
+    let mut sc = cur.scratch;
+    let mut i = lo;
+    let mut j = mid;
+    let mut k = lo;
+    while i < mid && j < hi {
+        let left_v = dyn_get<T>(&d, i);
+        let right_v = dyn_get<T>(&d, j);
+        if cmp(left_v, right_v) <= 0 {
+            sc = dyn_set<T>(sc, k, left_v)
+            i = i + (1 as i64)
+        } else {
+            sc = dyn_set<T>(sc, k, right_v)
+            j = j + (1 as i64)
+        }
+        k = k + (1 as i64)
+    }
+    if i < mid {
+        let rem = mid - i
+        let _r1 = dyn_copy_range<T>(&mut sc, k, &d, i, rem)
+        k = k + rem
+    }
+    if j < hi {
+        let rem = hi - j
+        let _r2 = dyn_copy_range<T>(&mut sc, k, &d, j, rem)
+    }
+    let _wb = dyn_copy_range<T>(&mut d, lo, &sc, lo, hi - lo)
+    return MergePair<T> { data: d, scratch: sc }
+}
+
+// --- Public Sorting APIs ---
+
+// Unstable in-place introsort. O(n log n) worst-case, O(log n) stack, zero heap.
+pub fun algo_sort_unstable_by<T>(arr: DynArr<T>, cmp: fun(T, T) -> i32) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let depth = (2 as i64) * algo_floor_log2(n);
+    return introsort_range_by<T>(arr, 0 as i64, n, depth, cmp)
+}
+
+fun insertion_sort_range_ord<T: Ord>(arr: DynArr<T>, lo: i64, hi: i64) {
+    let mut out = arr;
+    let mut i = lo + (1 as i64);
+    while i < hi {
+        let key = dyn_get<T>(&out, i);
+        let mut j = i;
+        while j > lo {
+            let prev = dyn_get<T>(&out, j - (1 as i64));
+            if prev.cmp(key) <= 0 {
+                break
+            }
+            out = dyn_set<T>(out, j, prev)
+            j = j - (1 as i64)
+        }
+        out = dyn_set<T>(out, j, key)
+        i = i + (1 as i64)
+    }
+    return out
+}
+
+fun sift_down_ord<T: Ord>(arr: DynArr<T>, lo: i64, count: i64, root_off: i64) {
+    let mut out = arr;
+    let mut root = root_off;
+    while true {
+        let left = (root * (2 as i64)) + (1 as i64);
+        if left >= count {
+            break
+        }
+        let mut largest = root;
+        if dyn_get<T>(&out, lo + largest).cmp(dyn_get<T>(&out, lo + left)) < 0 {
+            largest = left
+        }
+        let right = left + (1 as i64);
+        if right < count {
+            if dyn_get<T>(&out, lo + largest).cmp(dyn_get<T>(&out, lo + right)) < 0 {
+                largest = right
+            }
+        }
+        if largest == root {
+            break
+        }
+        out = algo_swap_unchecked<T>(out, lo + root, lo + largest)
+        root = largest
+    }
+    return out
+}
+
+fun heapsort_range_ord<T: Ord>(arr: DynArr<T>, lo: i64, hi: i64) {
+    let count = hi - lo;
+    if count <= (1 as i64) {
+        return arr
+    }
+    let mut out = arr;
+    let mut start = (count / (2 as i64)) - (1 as i64);
+    while start >= (0 as i64) {
+        out = sift_down_ord<T>(out, lo, count, start)
+        start = start - (1 as i64)
+    }
+    let mut end = count - (1 as i64);
+    while end > (0 as i64) {
+        out = algo_swap_unchecked<T>(out, lo, lo + end)
+        out = sift_down_ord<T>(out, lo, end, 0 as i64)
+        end = end - (1 as i64)
+    }
+    return out
+}
+
+fun median3_pivot_ord<T: Ord>(arr: DynArr<T>, lo: i64, mid: i64, hi_last: i64) {
+    let mut out = arr;
+    if dyn_get<T>(&out, mid).cmp(dyn_get<T>(&out, lo)) < 0 {
+        out = algo_swap_unchecked<T>(out, lo, mid)
+    }
+    if dyn_get<T>(&out, hi_last).cmp(dyn_get<T>(&out, lo)) < 0 {
+        out = algo_swap_unchecked<T>(out, lo, hi_last)
+    }
+    if dyn_get<T>(&out, mid).cmp(dyn_get<T>(&out, hi_last)) < 0 {
+        out = algo_swap_unchecked<T>(out, mid, hi_last)
+    }
+    return out
+}
+
+fun introsort_range_ord<T: Ord>(arr: DynArr<T>, lo: i64, hi: i64, depth: i64) {
+    let mut out = arr;
+    let mut l = lo;
+    let mut r = hi;
+    let mut d = depth;
+    while (r - l) > (16 as i64) {
+        if d <= (0 as i64) {
+            return heapsort_range_ord<T>(out, l, r)
+        }
+        d = d - (1 as i64)
+        let mid = l + ((r - l) / (2 as i64));
+        let last = r - (1 as i64);
+        out = median3_pivot_ord<T>(out, l, mid, last)
+        let pivot = dyn_get<T>(&out, last);
+        let mut i = l;
+        let mut j = last - (1 as i64);
+        while true {
+            while i < last {
+                if dyn_get<T>(&out, i).cmp(pivot) >= 0 {
+                    break
+                }
+                i = i + (1 as i64)
+            }
+            while j > l {
+                if dyn_get<T>(&out, j).cmp(pivot) <= 0 {
+                    break
+                }
+                j = j - (1 as i64)
+            }
+            if i >= j {
+                break
+            }
+            out = algo_swap_unchecked<T>(out, i, j)
+            i = i + (1 as i64)
+            j = j - (1 as i64)
+        }
+        out = algo_swap_unchecked<T>(out, i, last)
+        if (i - l) < (r - (i + (1 as i64))) {
+            out = introsort_range_ord<T>(out, l, i, d)
+            l = i + (1 as i64)
+        } else {
+            out = introsort_range_ord<T>(out, i + (1 as i64), r, d)
+            r = i
+        }
+    }
+    return insertion_sort_range_ord<T>(out, l, r)
+}
+
+pub fun algo_sort_unstable<T: Ord>(arr: DynArr<T>) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let depth = (2 as i64) * algo_floor_log2(n);
+    return introsort_range_ord<T>(arr, 0 as i64, n, depth)
+}
+
+// Stable merge sort. Uses bounded data-stack scratch buffer up to `ALGO_STABLE_SCRATCH_CAP`
+// (16384), then switches to O(1)-space in-place rotation merge sort for larger inputs.
+pub fun algo_sort_by<T>(arr: DynArr<T>, cmp: fun(T, T) -> i32) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    if n <= (24 as i64) {
+        return insertion_sort_range_by<T>(arr, 0 as i64, n, cmp)
+    }
+    if n <= ALGO_STABLE_SCRATCH_CAP {
+        let mut sc = dyn_empty<T>();
+        let _rc = dyn_copy_range<T>(&mut sc, 0 as i64, &arr, 0 as i64, n)
+        let res = merge_sort_buffered_range_by<T>(MergePair<T> { data: arr, scratch: sc }, 0 as i64, n, cmp);
+        return res.data
+    }
+    return merge_sort_inplace_range_by<T>(arr, 0 as i64, n, cmp)
+}
+
+fun lower_bound_sub_ord<T: Ord>(arr: &DynArr<T>, lo: i64, hi: i64, target: T) {
+    let mut l = lo;
+    let mut h = hi;
+    while l < h {
+        let mid = l + ((h - l) >> (1 as i64));
+        if dyn_get<T>(arr, mid).cmp(target) < 0 {
+            l = mid + (1 as i64)
+        } else {
+            h = mid
+        }
+    }
+    return l
+}
+
+fun upper_bound_sub_ord<T: Ord>(arr: &DynArr<T>, lo: i64, hi: i64, target: T) {
+    let mut l = lo;
+    let mut h = hi;
+    while l < h {
+        let mid = l + ((h - l) >> (1 as i64));
+        if dyn_get<T>(arr, mid).cmp(target) <= 0 {
+            l = mid + (1 as i64)
+        } else {
+            h = mid
+        }
+    }
+    return l
+}
+
+fun merge_in_place_ord<T: Ord>(arr: DynArr<T>, lo: i64, mid: i64, hi: i64) {
+    let len1 = mid - lo;
+    let len2 = hi - mid;
+    if len1 <= (0 as i64) || len2 <= (0 as i64) {
+        return arr
+    }
+    if dyn_get<T>(&arr, mid - (1 as i64)).cmp(dyn_get<T>(&arr, mid)) <= 0 {
+        return arr
+    }
+    if (hi - lo) <= (24 as i64) {
+        return insertion_sort_range_ord<T>(arr, lo, hi)
+    }
+    let mut first_cut = lo;
+    let mut second_cut = mid;
+    if len1 > len2 {
+        first_cut = lo + (len1 >> (1 as i64))
+        second_cut = lower_bound_sub_ord<T>(&arr, mid, hi, dyn_get<T>(&arr, first_cut))
+    } else {
+        second_cut = mid + (len2 >> (1 as i64))
+        first_cut = upper_bound_sub_ord<T>(&arr, lo, mid, dyn_get<T>(&arr, second_cut))
+    }
+    let mut out = algo_rotate_range<T>(arr, first_cut, mid, second_cut);
+    let new_mid = first_cut + (second_cut - mid);
+    out = merge_in_place_ord<T>(out, lo, first_cut, new_mid)
+    return merge_in_place_ord<T>(out, new_mid, second_cut, hi)
+}
+
+fun merge_sort_inplace_range_ord<T: Ord>(arr: DynArr<T>, lo: i64, hi: i64) {
+    if (hi - lo) <= (24 as i64) {
+        return insertion_sort_range_ord<T>(arr, lo, hi)
+    }
+    let mid = lo + ((hi - lo) >> (1 as i64));
+    let mut out = merge_sort_inplace_range_ord<T>(arr, lo, mid);
+    out = merge_sort_inplace_range_ord<T>(out, mid, hi)
+    return merge_in_place_ord<T>(out, lo, mid, hi)
+}
+
+fun merge_sort_buffered_range_ord<T: Ord>(mp: MergePair<T>, lo: i64, hi: i64) {
+    if (hi - lo) <= (24 as i64) {
+        let d = insertion_sort_range_ord<T>(mp.data, lo, hi);
+        return MergePair<T> { data: d, scratch: mp.scratch }
+    }
+    let mid = lo + ((hi - lo) >> (1 as i64));
+    let mut cur = merge_sort_buffered_range_ord<T>(mp, lo, mid);
+    cur = merge_sort_buffered_range_ord<T>(cur, mid, hi)
+    if dyn_get<T>(&cur.data, mid - (1 as i64)).cmp(dyn_get<T>(&cur.data, mid)) <= 0 {
+        return cur
+    }
+    let mut d = cur.data;
+    let mut sc = cur.scratch;
+    let mut i = lo;
+    let mut j = mid;
+    let mut k = lo;
+    while i < mid && j < hi {
+        let left_v = dyn_get<T>(&d, i);
+        let right_v = dyn_get<T>(&d, j);
+        if left_v.cmp(right_v) <= 0 {
+            sc = dyn_set<T>(sc, k, left_v)
+            i = i + (1 as i64)
+        } else {
+            sc = dyn_set<T>(sc, k, right_v)
+            j = j + (1 as i64)
+        }
+        k = k + (1 as i64)
+    }
+    if i < mid {
+        let rem = mid - i
+        let _r1 = dyn_copy_range<T>(&mut sc, k, &d, i, rem)
+        k = k + rem
+    }
+    if j < hi {
+        let rem = hi - j
+        let _r2 = dyn_copy_range<T>(&mut sc, k, &d, j, rem)
+    }
+    let _wb = dyn_copy_range<T>(&mut d, lo, &sc, lo, hi - lo)
+    return MergePair<T> { data: d, scratch: sc }
+}
+
+// Monomorphized stable merge sort (avoids closure indirect-call overhead per comparison).
+pub fun algo_sort<T: Ord>(arr: DynArr<T>) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    if n <= (24 as i64) {
+        return insertion_sort_range_ord<T>(arr, 0 as i64, n)
+    }
+    if n <= ALGO_STABLE_SCRATCH_CAP {
+        let mut sc = dyn_empty<T>();
+        let _rc = dyn_copy_range<T>(&mut sc, 0 as i64, &arr, 0 as i64, n)
+        let res = merge_sort_buffered_range_ord<T>(MergePair<T> { data: arr, scratch: sc }, 0 as i64, n);
+        return res.data
+    }
+    return merge_sort_inplace_range_ord<T>(arr, 0 as i64, n)
+}
+
+// --- Transformations ---
+
+// Mutates `arr` in-place, replacing every element with `value`.
+pub fun algo_fill<T>(arr: DynArr<T>, value: T) {
+    let n = dyn_len<T>(&arr);
+    let mut out = arr;
+    if n > (0 as i64) {
+        let _rc = dyn_fill<T>(&mut out, 0 as i64, n, value);
+    }
+    return out
+}
+
+// Bounds-checked in-place swap. Out-of-bounds indices leave `arr` unchanged.
+pub fun algo_swap<T>(arr: DynArr<T>, i: i64, j: i64) {
+    let n = dyn_len<T>(&arr);
+    if i < (0 as i64) || j < (0 as i64) || i >= n || j >= n || i == j {
+        return arr
+    }
+    return algo_swap_unchecked<T>(arr, i, j)
+}
+
+// Returns a new `DynArr<T>` containing copies of all elements from `src`.
+pub fun algo_copy<T>(src: &DynArr<T>) {
+    return dyn_copy<T>(src)
+}
+
+// Replaces contents of `dst` with copies of all elements from `src` (reuses `dst` capacity).
+pub fun algo_clone_from<T>(dst: DynArr<T>, src: &DynArr<T>) {
+    let src_len = dyn_len<T>(src);
+    if src_len == (0 as i64) {
+        return dyn_empty<T>()
+    }
+    let mut out = dst;
+    let _rc = dyn_copy_range<T>(&mut out, 0 as i64, src, 0 as i64, src_len);
+    if dyn_len<T>(&out) > src_len {
+        let mut dummy = dyn_get<T>(&out, 0 as i64);
+        while dyn_len<T>(&out) > src_len {
+            out = dyn_pop<T>(out, &mut dummy)
+        }
+    }
+    return out
+}
+
+pub fun algo_min_by<T>(arr: &DynArr<T>, cmp: fun(T, T) -> i32) {
+    let n = dyn_len<T>(arr);
+    if n == (0 as i64) {
+        return Option::None
+    }
+    let mut best = dyn_get<T>(arr, 0 as i64);
+    let mut i: i64 = 1;
+    while i < n {
+        let cur = dyn_get<T>(arr, i);
+        if cmp(cur, best) < 0 {
+            best = cur
+        }
+        i = i + (1 as i64)
+    }
+    return Option::Some(best)
+}
+
+pub fun algo_max_by<T>(arr: &DynArr<T>, cmp: fun(T, T) -> i32) {
+    let n = dyn_len<T>(arr);
+    if n == (0 as i64) {
+        return Option::None
+    }
+    let mut best = dyn_get<T>(arr, 0 as i64);
+    let mut i: i64 = 1;
+    while i < n {
+        let cur = dyn_get<T>(arr, i);
+        if cmp(cur, best) > 0 {
+            best = cur
+        }
+        i = i + (1 as i64)
+    }
+    return Option::Some(best)
+}
+
+pub fun algo_min<T: Ord>(arr: &DynArr<T>) {
+    let n = dyn_len<T>(arr);
+    if n == (0 as i64) {
+        return Option::None
+    }
+    let mut best = dyn_get<T>(arr, 0 as i64);
+    let mut i: i64 = 1;
+    while i < n {
+        let cur = dyn_get<T>(arr, i);
+        if cur.cmp(best) < 0 {
+            best = cur
+        }
+        i = i + (1 as i64)
+    }
+    return Option::Some(best)
+}
+
+pub fun algo_max<T: Ord>(arr: &DynArr<T>) {
+    let n = dyn_len<T>(arr);
+    if n == (0 as i64) {
+        return Option::None
+    }
+    let mut best = dyn_get<T>(arr, 0 as i64);
+    let mut i: i64 = 1;
+    while i < n {
+        let cur = dyn_get<T>(arr, i);
+        if cur.cmp(best) > 0 {
+            best = cur
+        }
+        i = i + (1 as i64)
+    }
+    return Option::Some(best)
+}
+
+pub fun algo_min_val<T: Ord>(a: T, b: T) {
+    if a.cmp(b) <= 0 {
+        return a
+    }
+    return b
+}
+
+pub fun algo_max_val<T: Ord>(a: T, b: T) {
+    if a.cmp(b) >= 0 {
+        return a
+    }
+    return b
+}
+
+pub fun algo_clamp<T: Ord>(val: T, lo: T, hi: T) {
+    if val.cmp(lo) < 0 {
+        return lo
+    }
+    if val.cmp(hi) > 0 {
+        return hi
+    }
+    return val
+}
+
+// Checked numeric aggregations (return `Result::Err(err_overflow())` on overflow).
+
+pub fun algo_sum_i64(arr: &DynArr<i64>) {
+    let n = dyn_len<i64>(arr);
+    let mut acc: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let v = dyn_get<i64>(arr, i);
+        if !checked_add_ok_i64(acc, v) {
+            return Result::Err(err_new(err_overflow(), "i64 sum overflow"))
+        }
+        acc = acc + v
+        i = i + (1 as i64)
+    }
+    return Result::Ok(acc)
+}
+
+pub fun algo_sum_i32(arr: &DynArr<i32>) {
+    let n = dyn_len<i32>(arr);
+    let mut acc: i32 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let v = dyn_get<i32>(arr, i);
+        if !checked_add_ok_i32(acc, v) {
+            return Result::Err(err_new(err_overflow(), "i32 sum overflow"))
+        }
+        acc = acc + v
+        i = i + (1 as i64)
+    }
+    return Result::Ok(acc)
+}
+
+pub fun algo_product_i64(arr: &DynArr<i64>) {
+    let n = dyn_len<i64>(arr);
+    let mut acc: i64 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        let v = dyn_get<i64>(arr, i);
+        if !checked_mul_ok_i64(acc, v) {
+            return Result::Err(err_new(err_overflow(), "i64 product overflow"))
+        }
+        acc = acc * v
+        i = i + (1 as i64)
+    }
+    return Result::Ok(acc)
+}
+
+pub fun algo_product_i32(arr: &DynArr<i32>) {
+    let n = dyn_len<i32>(arr);
+    let mut acc: i32 = 1;
+    let mut i: i64 = 0;
+    while i < n {
+        let v = dyn_get<i32>(arr, i);
+        if !checked_mul_ok_i32(acc, v) {
+            return Result::Err(err_new(err_overflow(), "i32 product overflow"))
+        }
+        acc = acc * v
+        i = i + (1 as i64)
+    }
+    return Result::Ok(acc)
+}
+
+// --- Partitioning & Deduplication ---
+
+pub struct PartitionResult<T> {
+    data: DynArr<T>,
+    split: i64,
+}
+
+// Mutates `arr` in-place so elements satisfying `pred` precede all others.
+// Preserves relative order of matching (`true`) elements; O(n) time, O(1) space.
+pub fun algo_partition<T>(arr: DynArr<T>, pred: fun(T) -> bool) {
+    let n = dyn_len<T>(&arr);
+    let mut out = arr;
+    let mut write: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        if pred(dyn_get<T>(&out, i)) {
+            out = algo_swap_unchecked<T>(out, write, i)
+            write = write + (1 as i64)
+        }
+        i = i + (1 as i64)
+    }
+    return PartitionResult<T> { data: out, split: write }
+}
+
+fun stable_partition_range<T>(arr: DynArr<T>, lo: i64, hi: i64, pred: fun(T) -> bool) {
+    let len = hi - lo;
+    if len <= (0 as i64) {
+        return PartitionResult<T> { data: arr, split: lo }
+    }
+    if len == (1 as i64) {
+        if pred(dyn_get<T>(&arr, lo)) {
+            return PartitionResult<T> { data: arr, split: hi }
+        }
+        return PartitionResult<T> { data: arr, split: lo }
+    }
+    let mid = lo + (len / (2 as i64));
+    let left = stable_partition_range<T>(arr, lo, mid, pred);
+    let right = stable_partition_range<T>(left.data, mid, hi, pred);
+    let rotated = algo_rotate_range<T>(right.data, left.split, mid, right.split);
+    return PartitionResult<T> { data: rotated, split: left.split + (right.split - mid) }
+}
+
+// Mutates `arr` in-place preserving relative order of BOTH `true` and `false` partitions.
+// O(n log n) time, O(1) extra space.
+pub fun algo_stable_partition<T>(arr: DynArr<T>, pred: fun(T) -> bool) {
+    let n = dyn_len<T>(&arr);
+    return stable_partition_range<T>(arr, 0 as i64, n, pred)
+}
+
+// Mutates `arr` in-place, removing consecutive duplicate runs and keeping the first of each run.
+pub fun algo_dedup_by<T>(arr: DynArr<T>, eq: fun(T, T) -> bool) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let mut out = arr;
+    let mut write: i64 = 1;
+    let mut read: i64 = 1;
+    let mut last_kept = dyn_get<T>(&out, 0 as i64);
+    while read < n {
+        let cur = dyn_get<T>(&out, read);
+        if !eq(last_kept, cur) {
+            out = dyn_set<T>(out, write, cur)
+            last_kept = cur
+            write = write + (1 as i64)
+        }
+        read = read + (1 as i64)
+    }
+    let mut dummy = dyn_get<T>(&out, 0 as i64);
+    while dyn_len<T>(&out) > write {
+        out = dyn_pop<T>(out, &mut dummy)
+    }
+    return out
+}
+
+pub fun algo_dedup<T: Eq>(arr: DynArr<T>) {
+    let n = dyn_len<T>(&arr);
+    if n <= (1 as i64) {
+        return arr
+    }
+    let mut out = arr;
+    let mut write: i64 = 1;
+    let mut read: i64 = 1;
+    let mut last_kept = dyn_get<T>(&out, 0 as i64);
+    while read < n {
+        let cur = dyn_get<T>(&out, read);
+        if !last_kept.eq(cur) {
+            out = dyn_set<T>(out, write, cur)
+            last_kept = cur
+            write = write + (1 as i64)
+        }
+        read = read + (1 as i64)
+    }
+    let mut dummy = dyn_get<T>(&out, 0 as i64);
+    while dyn_len<T>(&out) > write {
+        out = dyn_pop<T>(out, &mut dummy)
+    }
+    return out
+}
+
+// --- Contiguous FlatArr<T> Fast Algorithms (1-cycle addressing, &mut in-place ops) ---
+
+fun flat_swap_unchecked<T>(arr: &mut FlatArr<T>, i: i64, j: i64) {
+    if i == j { return }
+    let a = flat_get_unchecked<T>(arr, i)
+    let b = flat_get_unchecked<T>(arr, j)
+    flat_set_mut_unchecked<T>(arr, i, b)
+    flat_set_mut_unchecked<T>(arr, j, a)
+}
+
+pub fun flat_is_sorted<T: Ord>(arr: &FlatArr<T>) {
+    let n = flat_len<T>(arr)
+    let mut i: i64 = 1
+    while i < n {
+        if flat_get<T>(arr, i - 1).cmp(flat_get<T>(arr, i)) > 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fun flat_reverse<T>(arr: FlatArr<T>) {
+    let mut out = arr
+    let n = flat_len<T>(&out)
+    let _rc = flat_reverse_range<T>(&mut out, 0, n)
+    return out
+}
+
+pub fun flat_lower_bound<T: Ord>(arr: &FlatArr<T>, target: T) {
+    let mut lo: i64 = 0
+    let mut hi = flat_len<T>(arr)
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if flat_get<T>(arr, mid).cmp(target) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    return lo
+}
+
+// Hybrid binary search over contiguous FlatArr<T>: early-exit <= 64, branchless cmov-style > 64.
+pub fun flat_binary_search<T: Ord>(arr: &FlatArr<T>, target: T) {
+    let total = flat_len<T>(arr)
+    if total <= 0 { return Result::Err(0 as i64) }
+    if total <= 64 {
+        let mut lo: i64 = 0
+        let mut hi = total
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let c = flat_get_unchecked<T>(arr, mid).cmp(target)
+            if c < 0 { lo = mid + 1 } else if c > 0 { hi = mid } else { return Result::Ok(mid) }
+        }
+        return Result::Err(lo)
+    }
+    let mut size = total
+    let mut base: i64 = 0
+    while size > 1 {
+        let half = size >> 1
+        let mid = base + half
+        base = select_unpred_i64(flat_get_unchecked<T>(arr, mid).cmp(target) <= 0, mid, base)
+        size -= half
+    }
+    let c = flat_get_unchecked<T>(arr, base).cmp(target)
+    if c == 0 { return Result::Ok(base) }
+    if c < 0 { return Result::Err(base + 1) }
+    return Result::Err(base)
+}
+
+fun flat_insertion_sort_ord<T: Ord>(arr: &mut FlatArr<T>, lo: i64, hi: i64) {
+    let mut i = lo + 1
+    while i < hi {
+        let key = flat_get_unchecked<T>(arr, i)
+        let mut j = i
+        while j > lo {
+            let prev = flat_get_unchecked<T>(arr, j - 1)
+            if prev.cmp(key) <= 0 { break }
+            flat_set_mut_unchecked<T>(arr, j, prev)
+            j -= 1
+        }
+        flat_set_mut_unchecked<T>(arr, j, key)
+        i += 1
+    }
+}
+
+fun flat_sift_down_ord<T: Ord>(arr: &mut FlatArr<T>, lo: i64, count: i64, root_off: i64) {
+    let mut root = root_off
+    while true {
+        let left = (root * 2) + 1
+        if left >= count { break }
+        let mut largest = root
+        if flat_get_unchecked<T>(arr, lo + largest).cmp(flat_get_unchecked<T>(arr, lo + left)) < 0 { largest = left }
+        let right = left + 1
+        if right < count {
+            if flat_get_unchecked<T>(arr, lo + largest).cmp(flat_get_unchecked<T>(arr, lo + right)) < 0 { largest = right }
+        }
+        if largest == root { break }
+        flat_swap_unchecked<T>(arr, lo + root, lo + largest)
+        root = largest
+    }
+}
+
+fun flat_heapsort_ord<T: Ord>(arr: &mut FlatArr<T>, lo: i64, hi: i64) {
+    let count = hi - lo
+    if count <= 1 { return }
+    let mut start = (count >> 1) - 1
+    while start >= 0 {
+        flat_sift_down_ord<T>(arr, lo, count, start)
+        start -= 1
+    }
+    let mut end = count - 1
+    while end > 0 {
+        flat_swap_unchecked<T>(arr, lo, lo + end)
+        flat_sift_down_ord<T>(arr, lo, end, 0)
+        end -= 1
+    }
+}
+
+fun flat_sort3_idx<T: Ord>(arr: &mut FlatArr<T>, a: i64, b: i64, c: i64) {
+    if flat_get_unchecked<T>(arr, b).cmp(flat_get_unchecked<T>(arr, a)) < 0 { flat_swap_unchecked<T>(arr, a, b) }
+    if flat_get_unchecked<T>(arr, c).cmp(flat_get_unchecked<T>(arr, a)) < 0 { flat_swap_unchecked<T>(arr, a, c) }
+    if flat_get_unchecked<T>(arr, b).cmp(flat_get_unchecked<T>(arr, c)) < 0 { flat_swap_unchecked<T>(arr, b, c) }
+}
+
+fun flat_choose_pivot_ord<T: Ord>(arr: &mut FlatArr<T>, l: i64, r: i64) {
+    let n = r - l
+    let mid = l + (n >> 1)
+    let last = r - 1
+    if n > 64 {
+        let step = n >> 3
+        let l1 = l + step
+        let l2 = l + step * 2
+        let m1 = mid - step
+        let m2 = mid + step
+        let r1 = last - step * 2
+        let r2 = last - step
+        flat_sort3_idx<T>(arr, l, l1, l2)
+        flat_sort3_idx<T>(arr, m1, mid, m2)
+        flat_sort3_idx<T>(arr, r1, r2, last)
+        flat_sort3_idx<T>(arr, l2, m2, last)
+    } else {
+        flat_sort3_idx<T>(arr, l, mid, last)
+    }
+}
+
+// Branchless BlockQuicksort partition (Edelkamp & Weiss) over [l, r) with pivot at `r - 1`.
+// Uses fixed stack offset buffers (zero heap) and `& 63` masks for static bounds-check elision.
+fun flat_block_partition_ord<T: Ord>(arr: &mut FlatArr<T>, l: i64, r: i64) {
+    let last = r - 1
+    let pivot = flat_get_unchecked<T>(arr, last)
+    let mut left = l
+    let mut right = last
+    let mut off_l: [u8; 64] = [0 as u8; 64]
+    let mut off_r: [u8; 64] = [0 as u8; 64]
+    let mut num_l: i64 = 0
+    let mut num_r: i64 = 0
+    let mut start_l: i64 = 0
+    let mut start_r: i64 = 0
+
+    while (right - left) >= 128 {
+        if num_l == 0 {
+            let mut k: i64 = 0
+            while k < 64 {
+                let v = flat_get_unchecked<T>(arr, left + k)
+                off_l[num_l & 63] = k as u8
+                let ge: i64 = if v.cmp(pivot) >= 0 { 1 } else { 0 }
+                num_l += ge
+                k += 1
+            }
+            start_l = 0
+        }
+        if num_r == 0 {
+            let rbase = right - 1
+            let mut k: i64 = 0
+            while k < 64 {
+                let v = flat_get_unchecked<T>(arr, rbase - k)
+                off_r[num_r & 63] = k as u8
+                let le: i64 = if v.cmp(pivot) <= 0 { 1 } else { 0 }
+                num_r += le
+                k += 1
+            }
+            start_r = 0
+        }
+        let num = if num_l < num_r { num_l } else { num_r }
+        let rbase = right - 1
+        let mut s: i64 = 0
+        while s < num {
+            let li = left + (off_l[(start_l + s) & 63] as i64)
+            let ri = rbase - (off_r[(start_r + s) & 63] as i64)
+            let a = flat_get_unchecked<T>(arr, li)
+            let b = flat_get_unchecked<T>(arr, ri)
+            flat_set_mut_unchecked<T>(arr, li, b)
+            flat_set_mut_unchecked<T>(arr, ri, a)
+            s += 1
+        }
+        num_l -= num
+        num_r -= num
+        start_l += num
+        start_r += num
+        if num_l == 0 {
+            left += 64
+            start_l = 0
+        }
+        if num_r == 0 {
+            right -= 64
+            start_r = 0
+        }
+    }
+
+    // Small unpartitioned gap `[left, right)` (< 128 elements): finish with Hoare scan.
+    let mut i = left
+    let mut j = right - 1
+    while true {
+        while i < last {
+            if flat_get_unchecked<T>(arr, i).cmp(pivot) >= 0 { break }
+            i += 1
+        }
+        while j > l {
+            if flat_get_unchecked<T>(arr, j).cmp(pivot) <= 0 { break }
+            j -= 1
+        }
+        if i >= j { break }
+        flat_swap_unchecked<T>(arr, i, j)
+        i += 1
+        j -= 1
+    }
+    flat_swap_unchecked<T>(arr, i, last)
+    return i
+}
+
+fun flat_introsort_ord<T: Ord>(arr: &mut FlatArr<T>, lo: i64, hi: i64, depth: i64) {
+    let mut l = lo
+    let mut r = hi
+    let mut d = depth
+    while (r - l) > 24 {
+        if d <= 0 { flat_heapsort_ord<T>(arr, l, r); return }
+        d -= 1
+        flat_choose_pivot_ord<T>(arr, l, r)
+        let i = flat_block_partition_ord<T>(arr, l, r)
+        if (i - l) < (r - (i + 1)) {
+            flat_introsort_ord<T>(arr, l, i, d)
+            l = i + 1
+        } else {
+            flat_introsort_ord<T>(arr, i + 1, r, d)
+            r = i
+        }
+    }
+    flat_insertion_sort_ord<T>(arr, l, r)
+}
+
+// In-place introsort over contiguous FlatArr<T> (O(n log n) worst-case, zero heap).
+pub fun flat_sort_unstable<T: Ord>(arr: FlatArr<T>) {
+    let mut out = arr
+    let n = flat_len<T>(&out)
+    if n <= 1 { return out }
+    flat_introsort_ord<T>(&mut out, 0, n, 2 * algo_floor_log2(n))
+    return out
+}
+
+fun flat_merge_sort_ord<T: Ord>(d: &mut FlatArr<T>, sc: &mut FlatArr<T>, lo: i64, hi: i64) {
+    if (hi - lo) <= 24 { flat_insertion_sort_ord<T>(d, lo, hi); return }
+    let mid = lo + ((hi - lo) >> 1)
+    flat_merge_sort_ord<T>(d, sc, lo, mid)
+    flat_merge_sort_ord<T>(d, sc, mid, hi)
+    if flat_get<T>(d, mid - 1).cmp(flat_get<T>(d, mid)) <= 0 { return }
+    let mut i = lo
+    let mut j = mid
+    let mut k = lo
+    while i < mid && j < hi {
+        let lv = flat_get<T>(d, i)
+        let rv = flat_get<T>(d, j)
+        if lv.cmp(rv) <= 0 {
+            flat_set_mut<T>(sc, k, lv)
+            i += 1
+        } else {
+            flat_set_mut<T>(sc, k, rv)
+            j += 1
+        }
+        k += 1
+    }
+    if i < mid { let _r1 = flat_copy_range<T>(sc, k, d, i, mid - i) }
+    if j < hi { let _r2 = flat_copy_range<T>(sc, k, d, j, hi - j) }
+    let _wb = flat_copy_range<T>(d, lo, sc, lo, hi - lo)
+}
+
+// Stable merge sort over contiguous FlatArr<T> using a single contiguous scratch buffer.
+pub fun flat_sort<T: Ord>(arr: FlatArr<T>) {
+    let mut out = arr
+    let n = flat_len<T>(&out)
+    if n <= 1 { return out }
+    if n <= 24 { flat_insertion_sort_ord<T>(&mut out, 0, n); return out }
+    let mut sc = flat_empty<T>()
+    let _rc = flat_copy_range<T>(&mut sc, 0, &out, 0, n)
+    flat_merge_sort_ord<T>(&mut out, &mut sc, 0, n)
+    return out
+}

@@ -1,0 +1,85 @@
+import core.io
+import core.contracts
+import core.verify
+
+// Zero-overhead refinement type: checked statically when constant and at runtime otherwise.
+type Month = u8 where self >= 1 && self <= 12
+
+// Compile-time static effects (`![pure, no_alloc]`) + Blood-style contracts.
+// Run `falcon check --emit-smt` inside this project to export `.smt2` proof obligations.
+fun safe_div(a: i64, b: i64) ![pure, no_alloc]
+    requires b != 0
+    ensures result * b <= a
+{
+    return a / b
+}
+
+fun inc_pos(x: i64) ![pure, no_alloc]
+    requires x > 0
+    ensures result >= 2
+{
+    return x + 1
+}
+
+fun month_value(m: Month) ![pure, no_alloc]
+    ensures result >= 1 && result <= 12
+{
+    return m
+}
+
+// Finite-state machine verified exhaustively via BFS (`core.verify`).
+fun airlock_enabled(state: i64, act: i64) {
+    return if act == 0 {
+        state == 0
+    } else if act == 1 {
+        state == 1
+    } else if act == 2 {
+        state == 0
+    } else {
+        state == 2
+    }
+}
+
+fun airlock_step(state: i64, act: i64) {
+    return if act == 0 {
+        state | 1
+    } else if act == 1 {
+        state & 2
+    } else if act == 2 {
+        state | 2
+    } else {
+        state & 1
+    }
+}
+
+fun airlock_safe(state: i64) {
+    return state != 3
+}
+
+fun prop_add_zero(x: i64) {
+    return (x + 0) == x
+}
+
+fun main() ![io, alloc, panic, mut] {
+    let q = safe_div(21, 7)
+    let inc = inc_pos(q)
+    let m: Month = 6
+    let mv = month_value(m)
+    require_in_range_i64(mv as i64, 1, 12)
+
+    let mut sum: i64 = 0
+    for i in 0..4
+        invariant i >= 0
+    {
+        sum += i
+    }
+
+    let model = verify_state_machine(0, 64, 4, airlock_enabled, airlock_step, airlock_safe)
+    assert_model_holds(&model)
+
+    let prop = prop_check_i64(-100, 100, 100, 42, prop_add_zero)
+    assert_prop_holds(&prop)
+
+    println("contracts: q={q} inc={inc} month={mv} sum={sum}")
+    println("verify: bfs_states={model.states_explored} prop_cases={prop.cases_run}")
+}

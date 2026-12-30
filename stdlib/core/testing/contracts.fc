@@ -1,0 +1,54 @@
+// core.contracts: reusable precondition/postcondition helpers.
+import core.string
+
+pub fun require_non_negative(x: i32) {
+    return x >= 0
+}
+
+pub fun require_positive(x: i32) {
+    return x > 0
+}
+
+pub fun require_negative(x: i32) {
+    return x < 0
+}
+
+pub fun require_non_zero(x: i32) {
+    return x != 0
+}
+
+pub fun require_in_range(x: i32, lo: i32, hi: i32) {
+    return x >= lo && x <= hi
+}
+
+pub fun require_non_negative_i64(x: i64) {
+    return x >= 0
+}
+
+pub fun require_positive_i64(x: i64) {
+    return x > 0
+}
+
+pub fun require_negative_i64(x: i64) {
+    return x < 0
+}
+
+pub fun require_non_zero_i64(x: i64) {
+    return x != 0
+}
+
+pub fun require_in_range_i64(x: i64, lo: i64, hi: i64) {
+    return x >= lo && x <= hi
+}
+
+pub fun require_valid_index(idx: i64, len: i64) {
+    return idx >= 0 && idx < len
+}
+
+pub fun require_valid_range(start: i64, end: i64, len: i64) {
+    return start >= 0 && start <= end && end <= len
+}
+
+pub fun require_non_empty_str(s: &str) {
+    return !str_is_empty(s)
+}

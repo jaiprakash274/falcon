@@ -1,0 +1,173 @@
+// core.collections: stack-backed Stack, Queue, StackI32, QueueI32, MapI64, and SetI64.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+import core.array
+import core.option
+
+// --- Generic Stack<T> (LIFO over pointer-stable DynArr<T>) ---
+
+pub struct Stack<T> { data: DynArr<T> }
+
+pub fun stack_new<T>() { return Stack<T> { data: dyn_empty<T>() } }
+pub fun stack_push<T>(st: Stack<T>, val: T) { return Stack<T> { data: dyn_push<T>(st.data, val) } }
+pub fun stack_pop<T>(st: Stack<T>, out: &mut T) { return Stack<T> { data: dyn_pop<T>(st.data, out) } }
+pub fun stack_peek<T>(st: &Stack<T>) {
+    let n = dyn_len<T>(&(*st).data)
+    return if n == 0 { Option::None } else { Option::Some(dyn_get<T>(&(*st).data, n - 1)) }
+}
+pub fun stack_len<T>(st: &Stack<T>) { return dyn_len<T>(&(*st).data) }
+pub fun stack_is_empty<T>(st: &Stack<T>) { return dyn_len<T>(&(*st).data) == 0 }
+
+// --- Generic Queue<T> (growable ring buffer, reuses storage on drain) ---
+
+pub struct Queue<T> { data: DynArr<T>, head: i64, len: i64, cap: i64 }
+
+pub fun queue_new<T>() { return Queue<T> { data: dyn_empty<T>(), head: 0, len: 0, cap: 0 } }
+
+pub fun queue_push<T>(q: Queue<T>, val: T) {
+    let mut data = q.data
+    let head = q.head
+    let cap = q.cap
+    let len = q.len
+    if len >= cap {
+        let new_cap: i64 = if cap == 0 { 8 } else { cap * 2 }
+        let mut next = dyn_empty<T>()
+        if len > 0 {
+            let first = cap - head
+            let take1 = if first < len { first } else { len }
+            let _r1 = dyn_copy_range<T>(&mut next, 0, &data, head, take1)
+            if len > take1 { let _r2 = dyn_copy_range<T>(&mut next, take1, &data, 0, len - take1) }
+        }
+        return Queue<T> { data: dyn_push<T>(next, val), head: 0, len: len + 1, cap: new_cap }
+    }
+    let slot = (head + len) & (cap - 1)
+    data = if slot < dyn_len<T>(&data) { dyn_set<T>(data, slot, val) } else { dyn_push<T>(data, val) }
+    return Queue<T> { data: data, head: head, len: len + 1, cap: cap }
+}
+
+pub fun queue_pop<T>(q: Queue<T>, out: &mut T) {
+    if q.len <= 0 { return q }
+    *out = dyn_get<T>(&q.data, q.head)
+    let next_len = q.len - 1
+    if next_len == 0 { return Queue<T> { data: q.data, head: 0, len: 0, cap: q.cap } }
+    return Queue<T> { data: q.data, head: (q.head + 1) & (q.cap - 1), len: next_len, cap: q.cap }
+}
+
+pub fun queue_peek<T>(q: &Queue<T>) { return if (*q).len <= 0 { Option::None } else { Option::Some(dyn_get<T>(&(*q).data, (*q).head)) } }
+pub fun queue_len<T>(q: &Queue<T>) { return (*q).len }
+pub fun queue_is_empty<T>(q: &Queue<T>) { return (*q).len == 0 }
+
+// --- Specialized Compatibility Wrappers: StackI32 & QueueI32 (delegating to generic impl) ---
+
+pub struct StackI32 { data: DynArr<i32> }
+
+pub fun stack_i32_new() { return StackI32 { data: dyn_empty<i32>() } }
+pub fun stack_i32_push(st: StackI32, val: i32) { return StackI32 { data: dyn_push<i32>(st.data, val) } }
+pub fun stack_i32_pop(st: StackI32, out: &mut i32) { return StackI32 { data: dyn_pop<i32>(st.data, out) } }
+pub fun stack_i32_peek(st: &StackI32) {
+    let n = dyn_len<i32>(&(*st).data)
+    return if n == 0 { option_none_i32() } else { option_some_i32(dyn_get<i32>(&(*st).data, n - 1)) }
+}
+pub fun stack_i32_len(st: &StackI32) { return dyn_len<i32>(&(*st).data) }
+pub fun stack_i32_is_empty(st: &StackI32) { return dyn_len<i32>(&(*st).data) == 0 }
+
+pub struct QueueI32 { data: DynArr<i32>, head: i64, len: i64, cap: i64 }
+
+pub fun queue_i32_new() { return QueueI32 { data: dyn_empty<i32>(), head: 0, len: 0, cap: 0 } }
+pub fun queue_i32_push(q: QueueI32, val: i32) {
+    let next = queue_push<i32>(Queue<i32> { data: q.data, head: q.head, len: q.len, cap: q.cap }, val)
+    return QueueI32 { data: next.data, head: next.head, len: next.len, cap: next.cap }
+}
+pub fun queue_i32_pop(q: QueueI32, out: &mut i32) {
+    let next = queue_pop<i32>(Queue<i32> { data: q.data, head: q.head, len: q.len, cap: q.cap }, out)
+    return QueueI32 { data: next.data, head: next.head, len: next.len, cap: next.cap }
+}
+pub fun queue_i32_peek(q: &QueueI32) {
+    return if (*q).len <= 0 { option_none_i32() } else { option_some_i32(dyn_get<i32>(&(*q).data, (*q).head)) }
+}
+pub fun queue_i32_len(q: &QueueI32) { return (*q).len }
+pub fun queue_i32_is_empty(q: &QueueI32) { return (*q).len == 0 }
+
+// --- MapI64 (SoA SwissTable-style hash map over data stack, 17 B/entry) ---
+
+pub struct MapI64 { entries: i64, len: i64, cap: i64, tombstones: i64 }
+
+extern "C" {
+    fun rt_map_i64_insert(hdr: &mut MapI64, key: i64, val: i64) -> i32
+    fun rt_map_i64_get(hdr: &MapI64, key: i64, out: &mut i64) -> i32
+    fun rt_map_i64_contains(hdr: &MapI64, key: i64) -> bool
+    fun rt_map_i64_remove(hdr: &mut MapI64, key: i64) -> i32
+}
+
+pub fun map_i64_new() { return MapI64 { entries: 0, len: 0, cap: 0, tombstones: 0 } }
+pub fun map_i64_insert(m: MapI64, key: i64, val: i64) { let mut out = m; let _rc = rt_map_i64_insert(&mut out, key, val); return out }
+pub fun map_i64_get(m: &MapI64, key: i64, fallback: i64) { let mut v = fallback; return if rt_map_i64_get(m, key, &mut v) == 0 { v } else { fallback } }
+pub fun map_i64_try_get(m: &MapI64, key: i64, out: &mut i64) { return rt_map_i64_get(m, key, out) }
+pub fun map_i64_contains(m: &MapI64, key: i64) { return rt_map_i64_contains(m, key) }
+pub fun map_i64_remove(m: MapI64, key: i64) { let mut out = m; let _rc = rt_map_i64_remove(&mut out, key); return out }
+pub fun map_i64_len(m: &MapI64) { return (*m).len }
+pub fun map_i64_cap(m: &MapI64) { return (*m).cap }
+pub fun map_i64_is_empty(m: &MapI64) { return (*m).len == 0 }
+
+// --- SetI64 (built directly on MapI64) ---
+
+pub struct SetI64 { inner: MapI64 }
+
+pub fun set_i64_new() { return SetI64 { inner: map_i64_new() } }
+pub fun set_i64_insert(s: SetI64, key: i64) { return SetI64 { inner: map_i64_insert(s.inner, key, 1) } }
+pub fun set_i64_contains(s: &SetI64, key: i64) { return map_i64_contains(&(*s).inner, key) }
+pub fun set_i64_remove(s: SetI64, key: i64) { return SetI64 { inner: map_i64_remove(s.inner, key) } }
+pub fun set_i64_len(s: &SetI64) { return map_i64_len(&(*s).inner) }
+pub fun set_i64_is_empty(s: &SetI64) { return map_i64_is_empty(&(*s).inner) }
+
+// --- Method-style APIs ---
+
+impl StackI32 {
+    pub fun push(&mut self, val: i32) { *self = stack_i32_push(*self, val) }
+    pub fun pop(&mut self, out: &mut i32) { *self = stack_i32_pop(*self, out) }
+    pub fun peek(&self) { return stack_i32_peek(self) }
+    pub fun len(&self) { return stack_i32_len(self) }
+    pub fun is_empty(&self) { return stack_i32_is_empty(self) }
+}
+
+impl QueueI32 {
+    pub fun push(&mut self, val: i32) { *self = queue_i32_push(*self, val) }
+    pub fun pop(&mut self, out: &mut i32) { *self = queue_i32_pop(*self, out) }
+    pub fun peek(&self) { return queue_i32_peek(self) }
+    pub fun len(&self) { return queue_i32_len(self) }
+    pub fun is_empty(&self) { return queue_i32_is_empty(self) }
+}
+
+impl MapI64 {
+    pub fun insert(&mut self, key: i64, val: i64) { *self = map_i64_insert(*self, key, val) }
+    pub fun get(&self, key: i64, fallback: i64) { return map_i64_get(self, key, fallback) }
+    pub fun try_get(&self, key: i64, out: &mut i64) { return map_i64_try_get(self, key, out) }
+    pub fun contains(&self, key: i64) { return map_i64_contains(self, key) }
+    pub fun remove(&mut self, key: i64) { *self = map_i64_remove(*self, key) }
+    pub fun len(&self) { return map_i64_len(self) }
+    pub fun cap(&self) { return map_i64_cap(self) }
+    pub fun is_empty(&self) { return map_i64_is_empty(self) }
+}
+
+impl SetI64 {
+    pub fun insert(&mut self, key: i64) { *self = set_i64_insert(*self, key) }
+    pub fun contains(&self, key: i64) { return set_i64_contains(self, key) }
+    pub fun remove(&mut self, key: i64) { *self = set_i64_remove(*self, key) }
+    pub fun len(&self) { return set_i64_len(self) }
+    pub fun is_empty(&self) { return set_i64_is_empty(self) }
+}
+
+impl<T> Stack<T> {
+    pub fun push(&mut self, val: T) { *self = stack_push<T>(*self, val) }
+    pub fun pop(&mut self, out: &mut T) { *self = stack_pop<T>(*self, out) }
+    pub fun peek(&self) { return stack_peek<T>(self) }
+    pub fun len(&self) { return stack_len<T>(self) }
+    pub fun is_empty(&self) { return stack_is_empty<T>(self) }
+}
+
+impl<T> Queue<T> {
+    pub fun push(&mut self, val: T) { *self = queue_push<T>(*self, val) }
+    pub fun pop(&mut self, out: &mut T) { *self = queue_pop<T>(*self, out) }
+    pub fun peek(&self) { return queue_peek<T>(self) }
+    pub fun len(&self) { return queue_len<T>(self) }
+    pub fun is_empty(&self) { return queue_is_empty<T>(self) }
+}

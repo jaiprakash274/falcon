@@ -1,0 +1,39 @@
+import core.io
+import core.channel
+
+// Isolated OS-thread worker entry point (zero GC, dedicated worker data stack).
+worker fun double_worker(id: i32, arg: i64) {
+    return (arg * 2) as i32
+}
+
+fun main() {
+    // 1. Native concurrency keywords: `worker`, `spawn`, `send`, `receive`, `join`.
+    let w1 = spawn double_worker(21)
+    let send_rc = send(w1, 99)
+    let msg = receive(w1)
+    let code1 = join(w1)
+
+    let w2 = spawn double_worker(5)
+    let code2 = join w2
+
+    // 2. Bounded FIFO MPMC channel (`core.channel`).
+    let .Ok(ch) = channel_new(4) else {
+        eprintln("failed to create channel")
+        return
+    }
+    let _ = channel_send(&ch.sender, 10)
+    let _ = channel_send(&ch.sender, 20)
+    let .Ok(v1) = channel_receive(&ch.receiver) else {
+        eprintln("failed to receive first value")
+        return
+    }
+    let .Ok(v2) = channel_receive(&ch.receiver) else {
+        eprintln("failed to receive second value")
+        return
+    }
+    let _ = channel_close(ch.sender.handle)
+    let _ = channel_destroy(ch.sender.handle)
+
+    println("workers: send_rc={send_rc} msg_rc={msg} join1={code1} join2={code2}")
+    println("channel: received={v1}, {v2}")
+}

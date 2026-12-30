@@ -1,0 +1,194 @@
+// core.result: stack-backed Result types (no heap, no GC, no RC).
+// Preserves legacy concrete `ResultI32` alongside generic `Result<T, E>`, `From<T>`, and combinators.
+
+import core.io
+
+pub struct ResultI32 {
+    is_ok: bool,
+    value: i32,
+    err_code: i32,
+}
+
+pub fun result_ok_i32(value: i32) {
+    return ResultI32 { is_ok: true, value: value, err_code: 0 }
+}
+
+pub fun result_err_i32(code: i32) {
+    return ResultI32 { is_ok: false, value: 0, err_code: code }
+}
+
+pub fun result_is_ok_i32(res: ResultI32) {
+    return res.is_ok
+}
+
+pub fun result_is_err_i32(res: ResultI32) {
+    return !res.is_ok
+}
+
+pub fun result_unwrap_or_i32(res: ResultI32, fallback: i32) {
+    let mut out: i32 = fallback
+    if res.is_ok {
+        out = res.value
+    }
+    return out
+}
+
+pub fun result_error_code_i32(res: ResultI32) {
+    let mut out: i32 = 0
+    if !res.is_ok {
+        out = res.err_code
+    }
+    return out
+}
+
+// Generic `Result<T, E>` (reuses T33 generic enum lowering and T37 match lowering).
+pub enum Result<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+// Trait-based error conversion used by postfix `?` propagation.
+pub trait From<T> {
+    fun from(value: T) -> Self
+}
+
+pub fun result_is_ok<T, E>(res: &Result<T, E>) {
+    return match *res {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+pub fun result_is_err<T, E>(res: &Result<T, E>) {
+    return match *res {
+        Result::Ok(_) => false,
+        Result::Err(_) => true,
+    }
+}
+
+pub fun result_unwrap<T, E>(res: Result<T, E>) {
+    return match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            __falcon_panic_msg("called Result::unwrap() on an Err value")
+            result_unwrap<T, E>(res)
+        }
+    }
+}
+
+pub fun result_expect<T, E>(res: Result<T, E>, msg: str) {
+    return match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => {
+            __falcon_panic_msg(msg)
+            result_expect<T, E>(res, "")
+        }
+    }
+}
+
+pub fun result_unwrap_or<T, E>(res: Result<T, E>, fallback: T) {
+    return match res {
+        Result::Ok(v) => v,
+        Result::Err(_) => fallback,
+    }
+}
+
+pub fun result_map<T, E, U>(res: Result<T, E>, f: fun(T) -> U) {
+    return match res {
+        Result::Ok(v) => Result::Ok(f(v)),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+pub fun result_map_err<T, E, F>(res: Result<T, E>, f: fun(E) -> F) {
+    return match res {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(e) => Result::Err(f(e)),
+    }
+}
+
+pub fun result_and_then<T, E, U>(res: Result<T, E>, f: fun(T) -> Result<U, E>) {
+    return match res {
+        Result::Ok(v) => f(v),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+pub fun result_or_else<T, E, F>(res: Result<T, E>, f: fun(E) -> Result<T, F>) {
+    return match res {
+        Result::Ok(v) => Result::Ok(v),
+        Result::Err(e) => f(e),
+    }
+}
+
+// Inherent generic methods on `Result<T, E>` (reuses T32 monomorphization and static dispatch).
+impl<T, E> Result<T, E> {
+    pub fun is_ok(&self) {
+        return match *self {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    pub fun is_err(&self) {
+        return match *self {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        }
+    }
+
+    pub fun unwrap(self) {
+        return match self {
+            Result::Ok(v) => v,
+            Result::Err(_) => {
+                __falcon_panic_msg("called Result::unwrap() on an Err value")
+                result_unwrap<T, E>(self)
+            }
+        }
+    }
+
+    pub fun unwrap_or(self, fallback: T) {
+        return match self {
+            Result::Ok(v) => v,
+            Result::Err(_) => fallback,
+        }
+    }
+
+    pub fun expect(self, msg: str) {
+        return match self {
+            Result::Ok(v) => v,
+            Result::Err(_) => {
+                __falcon_panic_msg(msg)
+                result_expect<T, E>(self, "")
+            }
+        }
+    }
+
+    pub fun map<U>(self, f: fun(T) -> U) {
+        return match self {
+            Result::Ok(v) => Result::Ok(f(v)),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fun map_err<F>(self, f: fun(E) -> F) {
+        return match self {
+            Result::Ok(v) => Result::Ok(v),
+            Result::Err(e) => Result::Err(f(e)),
+        }
+    }
+
+    pub fun and_then<U>(self, f: fun(T) -> Result<U, E>) {
+        return match self {
+            Result::Ok(v) => f(v),
+            Result::Err(e) => Result::Err(e),
+        }
+    }
+
+    pub fun or_else<F>(self, f: fun(E) -> Result<T, F>) {
+        return match self {
+            Result::Ok(v) => Result::Ok(v),
+            Result::Err(e) => f(e),
+        }
+    }
+}

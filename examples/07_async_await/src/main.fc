@@ -1,0 +1,34 @@
+import core.io
+
+async fun add_after_yield(x: i32) {
+    await async_yield()
+    return x + 10
+}
+
+async fun compute(start: i32) {
+    let mut acc: i32 = start
+    let mut i: i32 = 0
+    while i < 2 {
+        acc = await add_after_yield(acc)
+        i += 1
+    }
+    async_yield().await
+    return add_after_yield(acc).await
+}
+
+fun main() {
+    // Poll a zero-heap stackless future step-by-step (Pending -> Ready).
+    let mut fut = add_after_yield(5)
+    let step1 = match poll_once(&mut fut) {
+        Poll::Pending => "pending",
+        Poll::Ready(_) => "ready",
+    }
+    let step2 = match poll_once(&mut fut) {
+        Poll::Pending => -1,
+        Poll::Ready(v) => v,
+    }
+
+    // Drive nested async loops and postfix `.await` via `block_on`.
+    let total = block_on(compute(1))
+    println("poll: step1={step1} step2={step2} compute(1)={total}")
+}

@@ -1,0 +1,506 @@
+// core.bytes: bounds-checked binary byte utilities, linear byte search, explicit endianness,
+// and exact IEEE-754 float bit conversions over `DynArr<u8>`.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Conventions:
+// - Treats data purely as raw bytes (`0..255`), preserving embedded `0x00` bytes; never assumes UTF-8.
+// - `byte_find` returns `Option::Some(0)` for an empty pattern.
+// - `byte_index_of` returns `0` for an empty pattern and `-1` when absent.
+// - `byte_find_last` returns `Option::Some(len)` for an empty pattern.
+// - `byte_count` counts non-overlapping occurrences and returns `0` for an empty pattern.
+// - All multi-byte reads/writes use explicit little-endian (`*_le`) or big-endian (`*_be`) order
+//   independent of host endianness, with overflow-safe bounds checks (`offset <= len && len - offset >= width`).
+import core.array
+import core.option
+import core.result
+import core.error
+
+extern "C" {
+    fun rt_f32_to_bits(x: f32) -> u32
+    fun rt_f32_from_bits(bits: u32) -> f32
+    fun rt_f64_to_bits(x: f64) -> u64
+    fun rt_f64_from_bits(bits: u64) -> f64
+    fun rt_str_from_u8_arr(hdr: &DynArr<u8>, start: i64, len: i64, out: &mut str) -> i32
+    fun rt_bytes_find(hay_hdr: &DynArr<u8>, start: i64, ndl_hdr: &DynArr<u8>, mode: i32) -> i64
+    fun rt_bytes_write_str(dst_hdr: &mut DynArr<u8>, dst_off: i64, s: &str) -> i32
+}
+
+pub enum ByteErrorKind {
+    OutOfBounds,
+    LengthOverflow,
+    InvalidUtf8,
+    InvalidInput,
+}
+
+pub struct ByteError {
+    kind: ByteErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun byte_err_bounds(msg: str) {
+    return ByteError { kind: ByteErrorKind::OutOfBounds, code: err_bounds(), message: msg }
+}
+
+pub fun byte_err_overflow(msg: str) {
+    return ByteError { kind: ByteErrorKind::LengthOverflow, code: err_overflow(), message: msg }
+}
+
+pub fun byte_err_utf8(msg: str) {
+    return ByteError { kind: ByteErrorKind::InvalidUtf8, code: err_invalid(), message: msg }
+}
+
+pub fun byte_err_invalid(msg: str) {
+    return ByteError { kind: ByteErrorKind::InvalidInput, code: err_invalid(), message: msg }
+}
+
+fun ok_bool_byte() {
+    let r: Result<bool, ByteError> = Result::Ok(true);
+    return r
+}
+
+fun err_bool_byte(e: ByteError) {
+    let r: Result<bool, ByteError> = Result::Err(e);
+    return r
+}
+
+fun check_range_width(len: i64, offset: i64, width: i64) {
+    if offset < (0 as i64) || width < (0 as i64) {
+        return false
+    }
+    if offset > len {
+        return false
+    }
+    if (len - offset) < width {
+        return false
+    }
+    return true
+}
+
+// --- Float Bit-Pattern Conversions (exact IEEE-754 bit preservation) ---
+
+pub fun f32_to_bits(x: f32) {
+    return rt_f32_to_bits(x)
+}
+
+pub fun f32_from_bits(bits: u32) {
+    return rt_f32_from_bits(bits)
+}
+
+pub fun f64_to_bits(x: f64) {
+    return rt_f64_to_bits(x)
+}
+
+pub fun f64_from_bits(bits: u64) {
+    return rt_f64_from_bits(bits)
+}
+
+// Converts `[start, start + len)` of raw bytes into a validated UTF-8 `str` (preserving `\0`).
+pub fun bytes_to_utf8_str(data: &DynArr<u8>, start: i64, len: i64) {
+    let total = dyn_len<u8>(data);
+    if !check_range_width(total, start, len) {
+        let e: Result<str, ByteError> = Result::Err(byte_err_bounds("byte slice out of bounds for UTF-8 conversion"));
+        return e
+    }
+    let mut out: str = "";
+    let rc = rt_str_from_u8_arr(data, start, len, &mut out);
+    if rc == -2 {
+        let e: Result<str, ByteError> = Result::Err(byte_err_utf8("invalid UTF-8 byte sequence"));
+        return e
+    }
+    if rc != 0 {
+        let e: Result<str, ByteError> = Result::Err(byte_err_bounds("invalid byte range for UTF-8 conversion"));
+        return e
+    }
+    let ok: Result<str, ByteError> = Result::Ok(out);
+    return ok
+}
+
+// --- Byte Utilities ---
+
+pub fun byte_length(data: &DynArr<u8>) {
+    return dyn_len<u8>(data)
+}
+
+pub fun byte_get(data: &DynArr<u8>, index: i64) {
+    let n = dyn_len<u8>(data);
+    if index < (0 as i64) || index >= n {
+        let e: Result<u8, ByteError> = Result::Err(byte_err_bounds("byte index out of bounds"));
+        return e
+    }
+    let ok: Result<u8, ByteError> = Result::Ok(dyn_get<u8>(data, index));
+    return ok
+}
+
+// Returns updated `DynArr<u8>` on valid index, or `Err` on out-of-bounds.
+pub fun byte_set(data: DynArr<u8>, index: i64, value: u8) {
+    let n = dyn_len<u8>(&data);
+    if index < (0 as i64) || index >= n {
+        let e: Result<DynArr<u8>, ByteError> = Result::Err(byte_err_bounds("byte index out of bounds"));
+        return e
+    }
+    let ok: Result<DynArr<u8>, ByteError> = Result::Ok(dyn_set<u8>(data, index, value));
+    return ok
+}
+
+// In-place bounds-checked setter that leaves `data` completely unchanged on failure.
+pub fun byte_try_set(data: &mut DynArr<u8>, index: i64, value: u8) {
+    let cur = *data;
+    let n = dyn_len<u8>(&cur);
+    if index < (0 as i64) || index >= n {
+        return err_bool_byte(byte_err_bounds("byte index out of bounds"))
+    }
+    *data = dyn_set<u8>(cur, index, value)
+    return ok_bool_byte()
+}
+
+// Lexicographic unsigned byte comparison: returns -1, 0, or 1.
+pub fun byte_compare(a: &DynArr<u8>, b: &DynArr<u8>) {
+    let rc = dyn_compare<u8>(a, b);
+    if rc != -2 {
+        return rc
+    }
+    return 0
+}
+
+pub fun byte_equal(a: &DynArr<u8>, b: &DynArr<u8>) {
+    if dyn_len<u8>(a) != dyn_len<u8>(b) {
+        return false
+    }
+    return dyn_compare<u8>(a, b) == 0
+}
+
+pub fun byte_copy(data: &DynArr<u8>) {
+    return dyn_copy<u8>(data)
+}
+
+pub fun byte_reverse(data: DynArr<u8>) {
+    let n = dyn_len<u8>(&data);
+    if n <= (1 as i64) {
+        return data
+    }
+    let mut out = data;
+    let mut lo: i64 = 0;
+    let mut hi: i64 = n - (1 as i64);
+    while lo < hi {
+        let a = dyn_get<u8>(&out, lo);
+        let b = dyn_get<u8>(&out, hi);
+        out = dyn_set<u8>(out, lo, b)
+        out = dyn_set<u8>(out, hi, a)
+        lo = lo + (1 as i64)
+        hi = hi - (1 as i64)
+    }
+    return out
+}
+
+// --- Byte Search (preserves embedded 0x00 bytes, handles empty patterns cleanly) ---
+
+fun match_at(data: &DynArr<u8>, start: i64, pattern: &DynArr<u8>, plen: i64) {
+    let mut j: i64 = 0;
+    while j < plen {
+        if dyn_get<u8>(data, start + j) != dyn_get<u8>(pattern, j) {
+            return false
+        }
+        j = j + (1 as i64)
+    }
+    return true
+}
+
+// Returns `0` for an empty pattern, or `-1` if `pattern` is not found.
+pub fun byte_index_of(data: &DynArr<u8>, pattern: &DynArr<u8>) {
+    return rt_bytes_find(data, 0 as i64, pattern, 0)
+}
+
+pub fun byte_find(data: &DynArr<u8>, pattern: &DynArr<u8>) {
+    let idx = byte_index_of(data, pattern);
+    if idx < (0 as i64) {
+        let none: Option<i64> = Option::None;
+        return none
+    }
+    let some: Option<i64> = Option::Some(idx);
+    return some
+}
+
+pub fun byte_contains(data: &DynArr<u8>, pattern: &DynArr<u8>) {
+    return byte_index_of(data, pattern) >= (0 as i64)
+}
+
+// Returns `Option::Some(len)` for an empty pattern.
+pub fun byte_find_last(data: &DynArr<u8>, pattern: &DynArr<u8>) {
+    let idx = rt_bytes_find(data, 0 as i64, pattern, 1);
+    if idx < (0 as i64) {
+        let none: Option<i64> = Option::None;
+        return none
+    }
+    let s: Option<i64> = Option::Some(idx);
+    return s
+}
+
+pub fun byte_starts_with(data: &DynArr<u8>, prefix: &DynArr<u8>) {
+    let n = dyn_len<u8>(data);
+    let pn = dyn_len<u8>(prefix);
+    if pn > n {
+        return false
+    }
+    return match_at(data, 0 as i64, prefix, pn)
+}
+
+pub fun byte_ends_with(data: &DynArr<u8>, suffix: &DynArr<u8>) {
+    let n = dyn_len<u8>(data);
+    let sn = dyn_len<u8>(suffix);
+    if sn > n {
+        return false
+    }
+    return match_at(data, n - sn, suffix, sn)
+}
+
+// Counts non-overlapping occurrences of `pattern` in `data` (`0` for an empty pattern).
+pub fun byte_count(data: &DynArr<u8>, pattern: &DynArr<u8>) {
+    return rt_bytes_find(data, 0 as i64, pattern, 2)
+}
+
+// --- Explicit Endianness Reads (unsigned & signed) ---
+
+pub fun read_u16_le(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 2 as i64) {
+        let e: Result<u16, ByteError> = Result::Err(byte_err_bounds("read_u16_le out of bounds"));
+        return e
+    }
+    let b0 = dyn_get<u8>(data, offset) as u16;
+    let b1 = dyn_get<u8>(data, offset + (1 as i64)) as u16;
+    let val: u16 = b0 | (b1 << (8 as u16));
+    let ok: Result<u16, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_u16_be(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 2 as i64) {
+        let e: Result<u16, ByteError> = Result::Err(byte_err_bounds("read_u16_be out of bounds"));
+        return e
+    }
+    let b0 = dyn_get<u8>(data, offset) as u16;
+    let b1 = dyn_get<u8>(data, offset + (1 as i64)) as u16;
+    let val: u16 = (b0 << (8 as u16)) | b1;
+    let ok: Result<u16, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_u32_le(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 4 as i64) {
+        let e: Result<u32, ByteError> = Result::Err(byte_err_bounds("read_u32_le out of bounds"));
+        return e
+    }
+    let b0 = dyn_get<u8>(data, offset) as u32;
+    let b1 = dyn_get<u8>(data, offset + (1 as i64)) as u32;
+    let b2 = dyn_get<u8>(data, offset + (2 as i64)) as u32;
+    let b3 = dyn_get<u8>(data, offset + (3 as i64)) as u32;
+    let val: u32 = b0 | (b1 << (8 as u32)) | (b2 << (16 as u32)) | (b3 << (24 as u32));
+    let ok: Result<u32, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_u32_be(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 4 as i64) {
+        let e: Result<u32, ByteError> = Result::Err(byte_err_bounds("read_u32_be out of bounds"));
+        return e
+    }
+    let b0 = dyn_get<u8>(data, offset) as u32;
+    let b1 = dyn_get<u8>(data, offset + (1 as i64)) as u32;
+    let b2 = dyn_get<u8>(data, offset + (2 as i64)) as u32;
+    let b3 = dyn_get<u8>(data, offset + (3 as i64)) as u32;
+    let val: u32 = (b0 << (24 as u32)) | (b1 << (16 as u32)) | (b2 << (8 as u32)) | b3;
+    let ok: Result<u32, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_u64_le(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 8 as i64) {
+        let e: Result<u64, ByteError> = Result::Err(byte_err_bounds("read_u64_le out of bounds"));
+        return e
+    }
+    let mut val: u64 = 0;
+    let mut i: i64 = 0;
+    while i < (8 as i64) {
+        let b = dyn_get<u8>(data, offset + i) as u64;
+        let shift = (i * (8 as i64)) as u64;
+        val = val | (b << shift)
+        i = i + (1 as i64)
+    }
+    let ok: Result<u64, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_u64_be(data: &DynArr<u8>, offset: i64) {
+    let n = dyn_len<u8>(data);
+    if !check_range_width(n, offset, 8 as i64) {
+        let e: Result<u64, ByteError> = Result::Err(byte_err_bounds("read_u64_be out of bounds"));
+        return e
+    }
+    let mut val: u64 = 0;
+    let mut i: i64 = 0;
+    while i < (8 as i64) {
+        let b = dyn_get<u8>(data, offset + i) as u64;
+        val = (val << (8 as u64)) | b
+        i = i + (1 as i64)
+    }
+    let ok: Result<u64, ByteError> = Result::Ok(val);
+    return ok
+}
+
+pub fun read_i16_le(data: &DynArr<u8>, offset: i64) {
+    return match read_u16_le(data, offset) {
+        Result::Ok(v) => { let ok: Result<i16, ByteError> = Result::Ok(v as i16); ok },
+        Result::Err(e) => { let er: Result<i16, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_i16_be(data: &DynArr<u8>, offset: i64) {
+    return match read_u16_be(data, offset) {
+        Result::Ok(v) => { let ok: Result<i16, ByteError> = Result::Ok(v as i16); ok },
+        Result::Err(e) => { let er: Result<i16, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_i32_le(data: &DynArr<u8>, offset: i64) {
+    return match read_u32_le(data, offset) {
+        Result::Ok(v) => { let ok: Result<i32, ByteError> = Result::Ok(v as i32); ok },
+        Result::Err(e) => { let er: Result<i32, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_i32_be(data: &DynArr<u8>, offset: i64) {
+    return match read_u32_be(data, offset) {
+        Result::Ok(v) => { let ok: Result<i32, ByteError> = Result::Ok(v as i32); ok },
+        Result::Err(e) => { let er: Result<i32, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_i64_le(data: &DynArr<u8>, offset: i64) {
+    return match read_u64_le(data, offset) {
+        Result::Ok(v) => { let ok: Result<i64, ByteError> = Result::Ok(v as i64); ok },
+        Result::Err(e) => { let er: Result<i64, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_i64_be(data: &DynArr<u8>, offset: i64) {
+    return match read_u64_be(data, offset) {
+        Result::Ok(v) => { let ok: Result<i64, ByteError> = Result::Ok(v as i64); ok },
+        Result::Err(e) => { let er: Result<i64, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_f32_le(data: &DynArr<u8>, offset: i64) {
+    return match read_u32_le(data, offset) {
+        Result::Ok(bits) => { let ok: Result<f32, ByteError> = Result::Ok(f32_from_bits(bits)); ok },
+        Result::Err(e) => { let er: Result<f32, ByteError> = Result::Err(e); er },
+    }
+}
+
+pub fun read_f64_le(data: &DynArr<u8>, offset: i64) {
+    return match read_u64_le(data, offset) {
+        Result::Ok(bits) => { let ok: Result<f64, ByteError> = Result::Ok(f64_from_bits(bits)); ok },
+        Result::Err(e) => { let er: Result<f64, ByteError> = Result::Err(e); er },
+    }
+}
+
+// --- Explicit Endianness Writes (in-place, leaves `data` intact on bounds failure) ---
+
+pub fun write_u16_le(data: &mut DynArr<u8>, offset: i64, value: u16) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 2 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u16_le out of bounds"))
+    }
+    let mut out = dyn_set<u8>(cur, offset, (value & (255 as u16)) as u8);
+    out = dyn_set<u8>(out, offset + (1 as i64), ((value >> (8 as u16)) & (255 as u16)) as u8)
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_u16_be(data: &mut DynArr<u8>, offset: i64, value: u16) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 2 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u16_be out of bounds"))
+    }
+    let mut out = dyn_set<u8>(cur, offset, ((value >> (8 as u16)) & (255 as u16)) as u8);
+    out = dyn_set<u8>(out, offset + (1 as i64), (value & (255 as u16)) as u8)
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_u32_le(data: &mut DynArr<u8>, offset: i64, value: u32) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 4 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u32_le out of bounds"))
+    }
+    let mut out = cur;
+    let mut i: i64 = 0;
+    while i < (4 as i64) {
+        let shift = (i * (8 as i64)) as u32;
+        out = dyn_set<u8>(out, offset + i, ((value >> shift) & (255 as u32)) as u8)
+        i = i + (1 as i64)
+    }
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_u32_be(data: &mut DynArr<u8>, offset: i64, value: u32) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 4 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u32_be out of bounds"))
+    }
+    let mut out = cur;
+    let mut i: i64 = 0;
+    while i < (4 as i64) {
+        let shift = (((3 as i64) - i) * (8 as i64)) as u32;
+        out = dyn_set<u8>(out, offset + i, ((value >> shift) & (255 as u32)) as u8)
+        i = i + (1 as i64)
+    }
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_u64_le(data: &mut DynArr<u8>, offset: i64, value: u64) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 8 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u64_le out of bounds"))
+    }
+    let mut out = cur;
+    let mut i: i64 = 0;
+    while i < (8 as i64) {
+        let shift = (i * (8 as i64)) as u64;
+        out = dyn_set<u8>(out, offset + i, ((value >> shift) & (255 as u64)) as u8)
+        i = i + (1 as i64)
+    }
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_u64_be(data: &mut DynArr<u8>, offset: i64, value: u64) {
+    let cur = *data;
+    if !check_range_width(dyn_len<u8>(&cur), offset, 8 as i64) {
+        return err_bool_byte(byte_err_bounds("write_u64_be out of bounds"))
+    }
+    let mut out = cur;
+    let mut i: i64 = 0;
+    while i < (8 as i64) {
+        let shift = (((7 as i64) - i) * (8 as i64)) as u64;
+        out = dyn_set<u8>(out, offset + i, ((value >> shift) & (255 as u64)) as u8)
+        i = i + (1 as i64)
+    }
+    *data = out
+    return ok_bool_byte()
+}
+
+pub fun write_i16_le(data: &mut DynArr<u8>, offset: i64, value: i16) { return write_u16_le(data, offset, value as u16) }
+pub fun write_i16_be(data: &mut DynArr<u8>, offset: i64, value: i16) { return write_u16_be(data, offset, value as u16) }
+pub fun write_i32_le(data: &mut DynArr<u8>, offset: i64, value: i32) { return write_u32_le(data, offset, value as u32) }
+pub fun write_i32_be(data: &mut DynArr<u8>, offset: i64, value: i32) { return write_u32_be(data, offset, value as u32) }
+pub fun write_i64_le(data: &mut DynArr<u8>, offset: i64, value: i64) { return write_u64_le(data, offset, value as u64) }
+pub fun write_i64_be(data: &mut DynArr<u8>, offset: i64, value: i64) { return write_u64_be(data, offset, value as u64) }
+pub fun write_f32_le(data: &mut DynArr<u8>, offset: i64, value: f32) { return write_u32_le(data, offset, f32_to_bits(value)) }
+pub fun write_f64_le(data: &mut DynArr<u8>, offset: i64, value: f64) { return write_u64_le(data, offset, f64_to_bits(value)) }

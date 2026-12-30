@@ -1,0 +1,240 @@
+// core.channel: bounded, FIFO, MPMC OS-blocking ring-buffer channels.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Safety & generic-value limitation:
+// - Arbitrary unserialized Falcon structs containing `str`, `DynArr<U>`, or `&T` references
+//   cannot be safely memcpy'd across isolated worker data stacks without creating dangling
+//   pointers or bypassing escape verification.
+// - Therefore, Falcon provides two type-safe bounded channel pools reusing `Sender<T>`,
+//   `Receiver<T>`, and `Channel<T>`:
+//   1. `Channel<i64>` (`channel_new`): native 64-bit scalar ring buffer (32 channels, cap <= 4096).
+//   2. `Channel<DynArr<u8>>` (`channel_bytes_new`): framed byte ring buffer (8 channels,
+//      cap <= 4096 messages, 262,144-byte ring, max 65,536 bytes/message) — ideal for large
+//      bounded messages and values serialized with `core.serialize`.
+// - `channel_close` marks the channel closed and wakes all blocked senders/receivers while
+//   keeping already-buffered FIFO items drainable; `channel_destroy` reclaims the bounded slot
+//   once no thread is blocked inside it. Zero-capacity rendezvous channels are deferred.
+import core.atomic
+import core.array
+import core.result
+
+pub const CHANNEL_MAX_CAPACITY: i64 = 4096
+pub const CHANNEL_MAX_MSG_BYTES: i64 = 65536
+
+extern "C" {
+    fun rt_sync_chan_create(kind: i32, capacity: i64, out_handle: &mut i64) -> i32
+    fun rt_sync_chan_send_i64(handle: i64, val: i64, timeout_ms: i64) -> i32
+    fun rt_sync_chan_recv_i64(handle: i64, timeout_ms: i64, out_val: &mut i64) -> i32
+    fun rt_sync_chan_send_bytes(handle: i64, src_hdr: &DynArr<u8>, timeout_ms: i64) -> i32
+    fun rt_sync_chan_recv_bytes(handle: i64, timeout_ms: i64, out_hdr: &mut DynArr<u8>) -> i32
+    fun rt_sync_chan_close(handle: i64) -> i32
+    fun rt_sync_chan_destroy(handle: i64) -> i32
+    fun rt_sync_chan_info(handle: i64, which: i32, out_val: &mut i64) -> i32
+}
+
+pub struct Sender<T> {
+    handle: i64,
+}
+
+pub struct Receiver<T> {
+    handle: i64,
+}
+
+pub struct Channel<T> {
+    sender: Sender<T>,
+    receiver: Receiver<T>,
+}
+
+// --- Scalar MPMC Channel (`Channel<i64>`) ---
+
+pub fun channel_new(capacity: i64) {
+    let mut h: i64 = 0;
+    let rc = rt_sync_chan_create(0, capacity, &mut h);
+    if rc != 0 {
+        let er: Result<Channel<i64>, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<Channel<i64>, SyncError> = Result::Ok(Channel {
+        sender: Sender { handle: h },
+        receiver: Receiver { handle: h },
+    });
+    return ok
+}
+
+pub fun channel_sender_from_handle(h: i64) { let s: Sender<i64> = Sender { handle: h }; return s }
+pub fun channel_receiver_from_handle(h: i64) { let r: Receiver<i64> = Receiver { handle: h }; return r }
+
+pub fun channel_send(sender: &Sender<i64>, value: i64) {
+    let rc = rt_sync_chan_send_i64((*sender).handle, value, -1 as i64);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_try_send(sender: &Sender<i64>, value: i64) {
+    let rc = rt_sync_chan_send_i64((*sender).handle, value, 0 as i64);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_send_timeout(sender: &Sender<i64>, value: i64, timeout_ms: i64) {
+    if timeout_ms < (0 as i64) { return err_sync_bool(sync_err_from_rt(-11)) }
+    let rc = rt_sync_chan_send_i64((*sender).handle, value, timeout_ms);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_receive(receiver: &Receiver<i64>) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_recv_i64((*receiver).handle, -1 as i64, &mut out);
+    if rc != 0 {
+        let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_try_receive(receiver: &Receiver<i64>) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_recv_i64((*receiver).handle, 0 as i64, &mut out);
+    if rc != 0 {
+        let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_receive_timeout(receiver: &Receiver<i64>, timeout_ms: i64) {
+    if timeout_ms < (0 as i64) {
+        let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(-11));
+        return er
+    }
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_recv_i64((*receiver).handle, timeout_ms, &mut out);
+    if rc != 0 {
+        let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<i64, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_close(handle: i64) {
+    let rc = rt_sync_chan_close(handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_destroy(handle: i64) {
+    let rc = rt_sync_chan_destroy(handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_length(handle: i64) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_info(handle, 0, &mut out);
+    if rc != 0 { let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<i64, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_capacity(handle: i64) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_info(handle, 1, &mut out);
+    if rc != 0 { let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<i64, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_is_empty(handle: i64) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_info(handle, 2, &mut out);
+    if rc != 0 { let er: Result<bool, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<bool, SyncError> = Result::Ok(out != (0 as i64));
+    return ok
+}
+
+pub fun channel_is_closed(handle: i64) {
+    let mut out: i64 = 0;
+    let rc = rt_sync_chan_info(handle, 3, &mut out);
+    if rc != 0 { let er: Result<bool, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<bool, SyncError> = Result::Ok(out != (0 as i64));
+    return ok
+}
+
+// --- Framed Bounded Byte-Message Channel (`Channel<DynArr<u8>>`) ---
+
+pub fun channel_bytes_new(capacity: i64) {
+    let mut h: i64 = 0;
+    let rc = rt_sync_chan_create(1, capacity, &mut h);
+    if rc != 0 {
+        let er: Result<Channel<DynArr<u8> >, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<Channel<DynArr<u8> >, SyncError> = Result::Ok(Channel {
+        sender: Sender { handle: h },
+        receiver: Receiver { handle: h },
+    });
+    return ok
+}
+
+pub fun channel_bytes_sender_from_handle(h: i64) { let s: Sender<DynArr<u8> > = Sender { handle: h }; return s }
+pub fun channel_bytes_receiver_from_handle(h: i64) { let r: Receiver<DynArr<u8> > = Receiver { handle: h }; return r }
+
+pub fun channel_bytes_send(sender: &Sender<DynArr<u8> >, data: &DynArr<u8>) {
+    let rc = rt_sync_chan_send_bytes((*sender).handle, data, -1 as i64);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_bytes_try_send(sender: &Sender<DynArr<u8> >, data: &DynArr<u8>) {
+    let rc = rt_sync_chan_send_bytes((*sender).handle, data, 0 as i64);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_bytes_send_timeout(sender: &Sender<DynArr<u8> >, data: &DynArr<u8>, timeout_ms: i64) {
+    if timeout_ms < (0 as i64) { return err_sync_bool(sync_err_from_rt(-11)) }
+    let rc = rt_sync_chan_send_bytes((*sender).handle, data, timeout_ms);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun channel_bytes_receive(receiver: &Receiver<DynArr<u8> >) {
+    let mut out = dyn_empty<u8>();
+    let rc = rt_sync_chan_recv_bytes((*receiver).handle, -1 as i64, &mut out);
+    if rc != 0 {
+        let er: Result<DynArr<u8>, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<DynArr<u8>, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_bytes_try_receive(receiver: &Receiver<DynArr<u8> >) {
+    let mut out = dyn_empty<u8>();
+    let rc = rt_sync_chan_recv_bytes((*receiver).handle, 0 as i64, &mut out);
+    if rc != 0 {
+        let er: Result<DynArr<u8>, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<DynArr<u8>, SyncError> = Result::Ok(out);
+    return ok
+}
+
+pub fun channel_bytes_receive_timeout(receiver: &Receiver<DynArr<u8> >, timeout_ms: i64) {
+    if timeout_ms < (0 as i64) {
+        let er: Result<DynArr<u8>, SyncError> = Result::Err(sync_err_from_rt(-11));
+        return er
+    }
+    let mut out = dyn_empty<u8>();
+    let rc = rt_sync_chan_recv_bytes((*receiver).handle, timeout_ms, &mut out);
+    if rc != 0 {
+        let er: Result<DynArr<u8>, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<DynArr<u8>, SyncError> = Result::Ok(out);
+    return ok
+}

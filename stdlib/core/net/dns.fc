@@ -1,0 +1,101 @@
+// core.dns: bounded OS-native DNS hostname resolution and reverse lookup.
+// Zero GC, zero Falcon heap allocation, zero shell commands or external resolver binaries.
+//
+// Platform notes:
+// - Uses `getaddrinfo`/`freeaddrinfo`/`getnameinfo` via Winsock2 (`ws2_32.dll`) on Windows and
+//   POSIX libc on Linux/macOS. OS-managed `addrinfo` memory is always freed immediately.
+// - Per-call DNS query timeout is NOT supported by standard POSIX `getaddrinfo` or Winsock
+//   `getaddrinfo`; OS resolver timeouts govern blocking duration.
+import core.net
+import core.array
+import core.string
+import core.result
+
+pub const DNS_MAX_HOSTNAME_LEN: i64 = 253
+pub const DNS_MAX_RESULTS: i32 = 64
+
+extern "C" {
+    fun rt_net_dns_resolve(host: &str, family: i32, max_results: i32, out_hdr: &mut DynArr<u8>) -> i32
+    fun rt_net_dns_reverse(family: i32, addr_hdr: &DynArr<u8>, port: i32, out_str: &mut str) -> i32
+}
+
+fun decode_dns_records(raw: &DynArr<u8>, count: i32) {
+    let mut out = dyn_empty<IpAddress>();
+    let mut i: i32 = 0;
+    while i < count {
+        let base = (i as i64) * (17 as i64);
+        let fam = dyn_get<u8>(raw, base) as i32;
+        if fam == 4 {
+            let v4 = ipv4_new(
+                dyn_get<u8>(raw, base + (1 as i64)),
+                dyn_get<u8>(raw, base + (2 as i64)),
+                dyn_get<u8>(raw, base + (3 as i64)),
+                dyn_get<u8>(raw, base + (4 as i64)),
+            );
+            out = dyn_push<IpAddress>(out, IpAddress::V4(v4))
+        } else if fam == 6 {
+            let v6 = ipv6_new(
+                dyn_get<u8>(raw, base + (1 as i64)), dyn_get<u8>(raw, base + (2 as i64)),
+                dyn_get<u8>(raw, base + (3 as i64)), dyn_get<u8>(raw, base + (4 as i64)),
+                dyn_get<u8>(raw, base + (5 as i64)), dyn_get<u8>(raw, base + (6 as i64)),
+                dyn_get<u8>(raw, base + (7 as i64)), dyn_get<u8>(raw, base + (8 as i64)),
+                dyn_get<u8>(raw, base + (9 as i64)), dyn_get<u8>(raw, base + (10 as i64)),
+                dyn_get<u8>(raw, base + (11 as i64)), dyn_get<u8>(raw, base + (12 as i64)),
+                dyn_get<u8>(raw, base + (13 as i64)), dyn_get<u8>(raw, base + (14 as i64)),
+                dyn_get<u8>(raw, base + (15 as i64)), dyn_get<u8>(raw, base + (16 as i64)),
+            );
+            out = dyn_push<IpAddress>(out, IpAddress::V6(v6))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fun dns_resolve_family(hostname: &str, family: i32, max_results: i32) {
+    let hlen = str_len(hostname);
+    if hlen == (0 as i64) || hlen > DNS_MAX_HOSTNAME_LEN {
+        let er: Result<DynArr<IpAddress>, NetworkError> = Result::Err(net_err_invalid_addr("hostname must be 1..253 bytes"));
+        return er
+    }
+    let mut cap = max_results;
+    if cap <= 0 {
+        let er: Result<DynArr<IpAddress>, NetworkError> = Result::Err(net_err_invalid_addr("max_results must be positive"));
+        return er
+    }
+    if cap > DNS_MAX_RESULTS {
+        cap = DNS_MAX_RESULTS
+    }
+    let mut raw = dyn_empty<u8>();
+    let rc = rt_net_dns_resolve(hostname, family, cap, &mut raw);
+    if rc < 0 {
+        let er: Result<DynArr<IpAddress>, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<DynArr<IpAddress>, NetworkError> = Result::Ok(decode_dns_records(&raw, rc));
+    return ok
+}
+
+pub fun dns_resolve(hostname: &str, max_results: i32) {
+    return dns_resolve_family(hostname, 0, max_results)
+}
+
+pub fun dns_resolve_ipv4(hostname: &str, max_results: i32) {
+    return dns_resolve_family(hostname, 4, max_results)
+}
+
+pub fun dns_resolve_ipv6(hostname: &str, max_results: i32) {
+    return dns_resolve_family(hostname, 6, max_results)
+}
+
+pub fun dns_reverse_lookup(ip: &IpAddress) {
+    let fam = ip_family(ip);
+    let addr_bytes = ip_to_bytes(ip);
+    let mut host: str = "";
+    let rc = rt_net_dns_reverse(fam, &addr_bytes, 0, &mut host);
+    if rc < 0 {
+        let er: Result<str, NetworkError> = Result::Err(net_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<str, NetworkError> = Result::Ok(host);
+    return ok
+}

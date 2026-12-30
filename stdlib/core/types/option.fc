@@ -1,0 +1,152 @@
+// core.option: stack-backed Option types (no heap, no GC, no RC).
+// Preserves legacy concrete `OptionI32` alongside generic `Option<T>` and combinators.
+
+import core.io
+
+pub struct OptionI32 {
+    has_value: bool,
+    value: i32,
+}
+
+pub fun option_some_i32(value: i32) {
+    return OptionI32 { has_value: true, value: value }
+}
+
+pub fun option_none_i32() {
+    return OptionI32 { has_value: false, value: 0 }
+}
+
+pub fun option_is_some_i32(opt: OptionI32) {
+    return opt.has_value
+}
+
+pub fun option_is_none_i32(opt: OptionI32) {
+    return !opt.has_value
+}
+
+pub fun option_unwrap_or_i32(opt: OptionI32, fallback: i32) {
+    let mut out: i32 = fallback
+    if opt.has_value {
+        out = opt.value
+    }
+    return out
+}
+
+// Generic `Option<T>` (reuses T33 generic enum lowering and T37 match lowering).
+pub enum Option<T> {
+    Some(T),
+    None,
+}
+
+pub fun option_is_some<T>(opt: &Option<T>) {
+    return match *opt {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fun option_is_none<T>(opt: &Option<T>) {
+    return match *opt {
+        Option::Some(_) => false,
+        Option::None => true,
+    }
+}
+
+pub fun option_unwrap<T>(opt: Option<T>) {
+    return match opt {
+        Option::Some(v) => v,
+        Option::None => {
+            __falcon_panic_msg("called Option::unwrap() on a None value")
+            option_unwrap<T>(opt)
+        }
+    }
+}
+
+pub fun option_expect<T>(opt: Option<T>, msg: str) {
+    return match opt {
+        Option::Some(v) => v,
+        Option::None => {
+            __falcon_panic_msg(msg)
+            option_expect<T>(opt, "")
+        }
+    }
+}
+
+pub fun option_unwrap_or<T>(opt: Option<T>, fallback: T) {
+    return match opt {
+        Option::Some(v) => v,
+        Option::None => fallback,
+    }
+}
+
+pub fun option_map<T, U>(opt: Option<T>, f: fun(T) -> U) {
+    return match opt {
+        Option::Some(v) => Option::Some(f(v)),
+        Option::None => Option::None,
+    }
+}
+
+pub fun option_and_then<T, U>(opt: Option<T>, f: fun(T) -> Option<U>) {
+    return match opt {
+        Option::Some(v) => f(v),
+        Option::None => Option::None,
+    }
+}
+
+// Inherent generic methods on `Option<T>` (reuses T32 monomorphization and static dispatch).
+impl<T> Option<T> {
+    pub fun is_some(&self) {
+        return match *self {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    pub fun is_none(&self) {
+        return match *self {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    pub fun unwrap(self) {
+        return match self {
+            Option::Some(v) => v,
+            Option::None => {
+                __falcon_panic_msg("called Option::unwrap() on a None value")
+                option_unwrap<T>(self)
+            }
+        }
+    }
+
+    pub fun unwrap_or(self, fallback: T) {
+        return match self {
+            Option::Some(v) => v,
+            Option::None => fallback,
+        }
+    }
+
+    pub fun expect(self, msg: str) {
+        return match self {
+            Option::Some(v) => v,
+            Option::None => {
+                __falcon_panic_msg(msg)
+                option_expect<T>(self, "")
+            }
+        }
+    }
+
+    pub fun map<U>(self, f: fun(T) -> U) {
+        return match self {
+            Option::Some(v) => Option::Some(f(v)),
+            Option::None => Option::None,
+        }
+    }
+
+    pub fun and_then<U>(self, f: fun(T) -> Option<U>) {
+        return match self {
+            Option::Some(v) => f(v),
+            Option::None => Option::None,
+        }
+    }
+}

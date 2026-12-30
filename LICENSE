@@ -1,0 +1,63 @@
+Falcon SDK Binary License Agreement (Proprietary)
+
+Copyright (c) 2026 Falcon Language Contributors.
+All rights reserved.
+
+This license governs your use of the prebuilt Falcon SDK (the "Software"),
+including the compiler binaries, runtime libraries, standard library files,
+headers, editor integration, installer, and documentation distributed with it.
+The Falcon compiler source code is proprietary and is NOT open-sourced under
+this agreement.
+
+1. Grant of License
+   Subject to the terms of this agreement, you are granted a free,
+   non-exclusive, non-transferable, revocable license to download, install,
+   and use the Software solely to develop, compile, test, and run your own
+   software applications ("Your Programs") for personal, educational, or
+   commercial purposes.
+
+2. Ownership of Your Programs
+   This agreement claims no ownership over Your Programs. You may distribute,
+   license, or sell executables compiled from Your Programs without royalty,
+   including any Falcon runtime component automatically linked into them by
+   the compiler as part of normal compilation.
+
+3. Restrictions
+   Without prior written permission from the copyright holder, you may NOT:
+   (a) redistribute, resell, sublicense, rent, lease, or repackage the
+       Software, its installer, or any standalone compiler/runtime binary;
+   (b) modify, patch, adapt, or create derivative works of the Software
+       (other than Your Programs built using the Software);
+   (c) reverse engineer, decompile, disassemble, or attempt to derive the
+       source code of the compiler binaries, except to the extent expressly
+       permitted by applicable law;
+   (d) remove, obscure, or alter any copyright, trademark, or license notice
+       included with the Software.
+
+4. Example Projects
+   Sample source files placed in the `examples/` directory are provided for
+   learning and reference. You may copy, modify, and adapt those example
+   `.fc` files inside Your Programs.
+
+5. Third-Party Tools
+   Native executable linking may rely on third-party tools installed
+   separately on your system (such as LLVM `clang`, platform linkers,
+   Microsoft Visual C++ Build Tools, or the Windows SDK). Those tools are
+   NOT part of the Software and remain subject to their respective licenses.
+
+6. No Warranty
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+   OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT.
+
+7. Limitation of Liability
+   IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY
+   DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+   (INCLUDING, BUT NOT LIMITED TO, LOSS OF DATA, PROFITS, OR BUSINESS
+   INTERRUPTION) ARISING IN ANY WAY OUT OF THE USE OF OR INABILITY TO USE
+   THE SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+8. Termination
+   This license terminates automatically without notice if you fail to comply
+   with any of its terms. Upon termination, you must cease all use of the
+   Software and destroy all copies in your possession.

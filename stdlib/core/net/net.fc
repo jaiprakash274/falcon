@@ -1,0 +1,558 @@
+// core.net: zero-GC, zero-heap IPv4/IPv6 addresses, SocketAddress, protocols, and structured
+// NetworkError types shared by `core.dns`, `core.tcp`, `core.udp`, and `core.http`.
+import core.array
+import core.string
+import core.strconv
+import core.result
+import core.error
+
+extern "C" {
+    fun rt_net_last_os_error() -> i32
+    fun rt_net_sock_close(handle: i64) -> i32
+    fun rt_net_sock_set_timeout(handle: i64, which: i32, timeout_ms: i32) -> i32
+    fun rt_net_sock_addr(handle: i64, peer: i32, out_hdr: &mut DynArr<u8>) -> i32
+}
+
+pub enum NetworkProtocol {
+    Tcp,
+    Udp,
+}
+
+pub enum NetworkErrorKind {
+    InvalidAddress,
+    InvalidPort,
+    AddressResolutionFailed,
+    ConnectionRefused,
+    ConnectionReset,
+    ConnectionClosed,
+    ConnectionTimeout,
+    ReadTimeout,
+    WriteTimeout,
+    NetworkUnreachable,
+    PermissionDenied,
+    ResourceExhausted,
+    InvalidSocketState,
+    UnsupportedOperation,
+    DatagramTooLarge,
+    UnexpectedEof,
+    ProtocolError,
+    WouldBlock,
+}
+
+pub struct NetworkError {
+    kind: NetworkErrorKind,
+    code: i32,
+    os_error: i32,
+    message: str,
+}
+
+pub fun net_err(kind: NetworkErrorKind, code: i32, os_err: i32, msg: str) {
+    return NetworkError { kind: kind, code: code, os_error: os_err, message: msg }
+}
+
+pub fun net_err_invalid_addr(msg: str) {
+    return net_err(NetworkErrorKind::InvalidAddress, err_invalid(), 0, msg)
+}
+
+pub fun net_err_invalid_port(msg: str) {
+    return net_err(NetworkErrorKind::InvalidPort, err_invalid(), 0, msg)
+}
+
+pub fun net_err_from_rt(rc: i32) {
+    let os_e = rt_net_last_os_error();
+    if rc == -1 { return net_err(NetworkErrorKind::InvalidAddress, err_invalid(), os_e, "invalid network address") }
+    if rc == -2 { return net_err(NetworkErrorKind::InvalidPort, err_invalid(), os_e, "invalid port (expected 0..65535)") }
+    if rc == -3 { return net_err(NetworkErrorKind::AddressResolutionFailed, err_not_found(), os_e, "DNS address resolution failed") }
+    if rc == -4 { return net_err(NetworkErrorKind::ConnectionRefused, err_io(), os_e, "connection refused") }
+    if rc == -5 { return net_err(NetworkErrorKind::ConnectionReset, err_io(), os_e, "connection reset by peer") }
+    if rc == -6 { return net_err(NetworkErrorKind::ConnectionClosed, err_io(), os_e, "connection closed") }
+    if rc == -7 { return net_err(NetworkErrorKind::ConnectionTimeout, err_io(), os_e, "connection timed out") }
+    if rc == -8 { return net_err(NetworkErrorKind::ReadTimeout, err_io(), os_e, "read timed out") }
+    if rc == -9 { return net_err(NetworkErrorKind::WriteTimeout, err_io(), os_e, "write timed out") }
+    if rc == -10 { return net_err(NetworkErrorKind::NetworkUnreachable, err_io(), os_e, "network or host unreachable") }
+    if rc == -11 { return net_err(NetworkErrorKind::PermissionDenied, err_permission(), os_e, "network permission denied") }
+    if rc == -12 { return net_err(NetworkErrorKind::ResourceExhausted, err_full(), os_e, "socket table or OS buffer exhausted") }
+    if rc == -13 { return net_err(NetworkErrorKind::InvalidSocketState, err_invalid(), os_e, "invalid or closed socket handle") }
+    if rc == -14 { return net_err(NetworkErrorKind::UnsupportedOperation, err_invalid(), os_e, "unsupported network operation") }
+    if rc == -15 { return net_err(NetworkErrorKind::DatagramTooLarge, err_overflow(), os_e, "UDP datagram exceeds buffer size") }
+    if rc == -16 { return net_err(NetworkErrorKind::UnexpectedEof, err_empty(), os_e, "unexpected end of stream") }
+    if rc == -18 { return net_err(NetworkErrorKind::WouldBlock, err_io(), os_e, "operation would block") }
+    return net_err(NetworkErrorKind::ProtocolError, err_io(), os_e, "network protocol or OS error")
+}
+
+// --- Address Representations (fixed-size value structs, zero dynamic allocation) ---
+
+pub struct Ipv4Address {
+    octets: [u8; 4],
+}
+
+pub struct Ipv6Address {
+    octets: [u8; 16],
+}
+
+pub enum IpAddress {
+    V4(Ipv4Address),
+    V6(Ipv6Address),
+}
+
+pub struct SocketAddress {
+    ip: IpAddress,
+    port: i32,
+}
+
+pub fun port_is_valid(port: i32) {
+    return port >= 0 && port <= 65535
+}
+
+pub fun ipv4_new(a: u8, b: u8, c: u8, d: u8) {
+    return Ipv4Address { octets: [a, b, c, d] }
+}
+
+pub fun ipv4_loopback() {
+    return ipv4_new(127 as u8, 0 as u8, 0 as u8, 1 as u8)
+}
+
+pub fun ipv4_unspecified() {
+    return ipv4_new(0 as u8, 0 as u8, 0 as u8, 0 as u8)
+}
+
+pub fun ipv4_eq(a: &Ipv4Address, b: &Ipv4Address) {
+    return (*a).octets[0] == (*b).octets[0]
+        && (*a).octets[1] == (*b).octets[1]
+        && (*a).octets[2] == (*b).octets[2]
+        && (*a).octets[3] == (*b).octets[3]
+}
+
+pub fun ipv6_new(
+    b0: u8, b1: u8, b2: u8, b3: u8,
+    b4: u8, b5: u8, b6: u8, b7: u8,
+    b8: u8, b9: u8, b10: u8, b11: u8,
+    b12: u8, b13: u8, b14: u8, b15: u8,
+) {
+    return Ipv6Address { octets: [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15] }
+}
+
+pub fun ipv6_loopback() {
+    let z: u8 = 0;
+    return ipv6_new(z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, 1 as u8)
+}
+
+pub fun ipv6_unspecified() {
+    let z: u8 = 0;
+    return ipv6_new(z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+}
+
+pub fun ipv6_eq(a: &Ipv6Address, b: &Ipv6Address) {
+    let mut i: i32 = 0;
+    while i < 16 {
+        if (*a).octets[i] != (*b).octets[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+pub fun ip_eq(a: &IpAddress, b: &IpAddress) {
+    return match *a {
+        IpAddress::V4(va) => match *b {
+            IpAddress::V4(vb) => ipv4_eq(&va, &vb),
+            IpAddress::V6(_) => false,
+        },
+        IpAddress::V6(va) => match *b {
+            IpAddress::V4(_) => false,
+            IpAddress::V6(vb) => ipv6_eq(&va, &vb),
+        },
+    }
+}
+
+pub fun socket_addr_new(ip: IpAddress, port: i32) {
+    if !port_is_valid(port) {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_invalid_port("port must be in 0..65535"));
+        return er
+    }
+    let ok: Result<SocketAddress, NetworkError> = Result::Ok(SocketAddress { ip: ip, port: port });
+    return ok
+}
+
+pub fun socket_addr_v4(a: u8, b: u8, c: u8, d: u8, port: i32) {
+    return socket_addr_new(IpAddress::V4(ipv4_new(a, b, c, d)), port)
+}
+
+pub fun socket_addr_v6(addr: Ipv6Address, port: i32) {
+    return socket_addr_new(IpAddress::V6(addr), port)
+}
+
+pub fun socket_addr_eq(a: &SocketAddress, b: &SocketAddress) {
+    if (*a).port != (*b).port {
+        return false
+    }
+    return ip_eq(&(*a).ip, &(*b).ip)
+}
+
+// --- Address ABI Encoding / Decoding Helpers ---
+
+pub fun ip_family(ip: &IpAddress) {
+    return match *ip {
+        IpAddress::V4(_) => 4,
+        IpAddress::V6(_) => 6,
+    }
+}
+
+pub fun ip_to_bytes(ip: &IpAddress) {
+    let mut out = dyn_empty<u8>();
+    match *ip {
+        IpAddress::V4(v4) => {
+            out = dyn_grow<u8>(out, 4 as i64)
+            let mut i: i32 = 0;
+            while i < 4 {
+                out = dyn_push<u8>(out, v4.octets[i])
+                i = i + 1
+            }
+        },
+        IpAddress::V6(v6) => {
+            out = dyn_grow<u8>(out, 16 as i64)
+            let mut i: i32 = 0;
+            while i < 16 {
+                out = dyn_push<u8>(out, v6.octets[i])
+                i = i + 1
+            }
+        },
+    }
+    return out
+}
+
+// Decodes a 20-byte runtime socket record `[family, 0, port_hi, port_lo, addr16]`.
+pub fun socket_addr_decode_rec(rec: &DynArr<u8>) {
+    if dyn_len<u8>(rec) < (20 as i64) {
+        let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_invalid_addr("truncated socket address record"));
+        return er
+    }
+    let fam = dyn_get<u8>(rec, 0 as i64) as i32;
+    let phi = dyn_get<u8>(rec, 2 as i64) as i32;
+    let plo = dyn_get<u8>(rec, 3 as i64) as i32;
+    let port = (phi << 8) | plo;
+    if fam == 4 {
+        let v4 = ipv4_new(
+            dyn_get<u8>(rec, 4 as i64),
+            dyn_get<u8>(rec, 5 as i64),
+            dyn_get<u8>(rec, 6 as i64),
+            dyn_get<u8>(rec, 7 as i64),
+        );
+        let ok: Result<SocketAddress, NetworkError> = Result::Ok(SocketAddress { ip: IpAddress::V4(v4), port: port });
+        return ok
+    }
+    if fam == 6 {
+        let v6 = ipv6_new(
+            dyn_get<u8>(rec, 4 as i64), dyn_get<u8>(rec, 5 as i64),
+            dyn_get<u8>(rec, 6 as i64), dyn_get<u8>(rec, 7 as i64),
+            dyn_get<u8>(rec, 8 as i64), dyn_get<u8>(rec, 9 as i64),
+            dyn_get<u8>(rec, 10 as i64), dyn_get<u8>(rec, 11 as i64),
+            dyn_get<u8>(rec, 12 as i64), dyn_get<u8>(rec, 13 as i64),
+            dyn_get<u8>(rec, 14 as i64), dyn_get<u8>(rec, 15 as i64),
+            dyn_get<u8>(rec, 16 as i64), dyn_get<u8>(rec, 17 as i64),
+            dyn_get<u8>(rec, 18 as i64), dyn_get<u8>(rec, 19 as i64),
+        );
+        let ok: Result<SocketAddress, NetworkError> = Result::Ok(SocketAddress { ip: IpAddress::V6(v6), port: port });
+        return ok
+    }
+    let er: Result<SocketAddress, NetworkError> = Result::Err(net_err_invalid_addr("unknown address family in socket record"));
+    return er
+}
+
+// --- Parsing & Formatting ---
+
+fun parse_octet(s: &str, start: i64, end: i64) {
+    let len = end - start;
+    if len <= (0 as i64) || len > (3 as i64) {
+        let er: Result<u8, NetworkError> = Result::Err(net_err_invalid_addr("invalid IPv4 octet length"));
+        return er
+    }
+    // Reject leading zeros on multi-digit octets (e.g. "01") to avoid octal ambiguity.
+    if len > (1 as i64) {
+        if str_byte_at(s, start) == 48 {
+            let er: Result<u8, NetworkError> = Result::Err(net_err_invalid_addr("leading zero in IPv4 octet"));
+            return er
+        }
+    }
+    let mut val: i32 = 0;
+    let mut i = start;
+    while i < end {
+        let b = str_byte_at(s, i);
+        if b < 48 || b > 57 {
+            let er: Result<u8, NetworkError> = Result::Err(net_err_invalid_addr("non-digit in IPv4 address"));
+            return er
+        }
+        val = (val * 10) + (b - 48)
+        i = i + (1 as i64)
+    }
+    if val > 255 {
+        let er: Result<u8, NetworkError> = Result::Err(net_err_invalid_addr("IPv4 octet out of range 0..255"));
+        return er
+    }
+    let ok: Result<u8, NetworkError> = Result::Ok(val as u8);
+    return ok
+}
+
+pub fun ipv4_parse(s: &str) {
+    let n = str_len(s);
+    if n < (7 as i64) || n > (15 as i64) {
+        let er: Result<Ipv4Address, NetworkError> = Result::Err(net_err_invalid_addr("invalid IPv4 string length"));
+        return er
+    }
+    let mut parts: [u8; 4] = [0 as u8, 0 as u8, 0 as u8, 0 as u8];
+    let mut part_idx: i32 = 0;
+    let mut start: i64 = 0;
+    let mut i: i64 = 0;
+    while i <= n {
+        let is_end = i == n;
+        let is_dot = if !is_end { str_byte_at(s, i) == 46 } else { false };
+        if is_end || is_dot {
+            if part_idx >= 4 {
+                let er: Result<Ipv4Address, NetworkError> = Result::Err(net_err_invalid_addr("too many octets in IPv4 address"));
+                return er
+            }
+            match parse_octet(s, start, i) {
+                Result::Ok(v) => { parts[part_idx] = v },
+                Result::Err(e) => {
+                    let er: Result<Ipv4Address, NetworkError> = Result::Err(e);
+                    return er
+                },
+            }
+            part_idx = part_idx + 1
+            start = i + (1 as i64)
+        }
+        i = i + (1 as i64)
+    }
+    if part_idx != 4 {
+        let er: Result<Ipv4Address, NetworkError> = Result::Err(net_err_invalid_addr("expected 4 octets in IPv4 address"));
+        return er
+    }
+    let ok: Result<Ipv4Address, NetworkError> = Result::Ok(Ipv4Address { octets: parts });
+    return ok
+}
+
+fun hex_digit_val(b: i32) {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return (b - 65) + 10 }
+    if b >= 97 && b <= 102 { return (b - 97) + 10 }
+    return -1
+}
+
+fun parse_hextet(s: &str, start: i64, end: i64) {
+    let len = end - start;
+    if len <= (0 as i64) || len > (4 as i64) {
+        let er: Result<u16, NetworkError> = Result::Err(net_err_invalid_addr("invalid IPv6 hextet length"));
+        return er
+    }
+    let mut val: u16 = 0;
+    let mut i = start;
+    while i < end {
+        let d = hex_digit_val(str_byte_at(s, i));
+        if d < 0 {
+            let er: Result<u16, NetworkError> = Result::Err(net_err_invalid_addr("invalid hex digit in IPv6 address"));
+            return er
+        }
+        val = (val << (4 as u16)) | (d as u16)
+        i = i + (1 as i64)
+    }
+    let ok: Result<u16, NetworkError> = Result::Ok(val);
+    return ok
+}
+
+pub fun ipv6_parse(s: &str) {
+    let n = str_len(s);
+    if n < (2 as i64) || n > (39 as i64) {
+        let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("invalid IPv6 string length"));
+        return er
+    }
+    let mut left: [u16; 8] = [0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16];
+    let mut right: [u16; 8] = [0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16, 0 as u16];
+    let mut lcnt: i32 = 0;
+    let mut rcnt: i32 = 0;
+    let mut seen_double = false;
+    let mut i: i64 = 0;
+    let mut seg_start: i64 = 0;
+    while i <= n {
+        let is_end = i == n;
+        let is_colon = if !is_end { str_byte_at(s, i) == 58 } else { false };
+        if is_end || is_colon {
+            if i == seg_start {
+                if is_colon {
+                    if (i + (1 as i64)) < n {
+                        if str_byte_at(s, i + (1 as i64)) == 58 {
+                            if seen_double {
+                                let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("multiple '::' in IPv6 address"));
+                                return er
+                            }
+                            seen_double = true
+                            i = i + (2 as i64)
+                            seg_start = i
+                            continue
+                        }
+                    }
+                }
+                if !is_end {
+                    let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("unexpected ':' in IPv6 address"));
+                    return er
+                }
+            } else {
+                let mut h: u16 = 0;
+                match parse_hextet(s, seg_start, i) {
+                    Result::Ok(v) => { h = v },
+                    Result::Err(e) => {
+                        let er: Result<Ipv6Address, NetworkError> = Result::Err(e);
+                        return er
+                    },
+                }
+                if seen_double {
+                    if rcnt >= 8 {
+                        let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("too many IPv6 groups"));
+                        return er
+                    }
+                    right[rcnt] = h
+                    rcnt = rcnt + 1
+                } else {
+                    if lcnt >= 8 {
+                        let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("too many IPv6 groups"));
+                        return er
+                    }
+                    left[lcnt] = h
+                    lcnt = lcnt + 1
+                }
+                if is_colon {
+                    if (i + (1 as i64)) < n {
+                        if str_byte_at(s, i + (1 as i64)) == 58 {
+                            if seen_double {
+                                let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("multiple '::' in IPv6 address"));
+                                return er
+                            }
+                            seen_double = true
+                            i = i + (2 as i64)
+                            seg_start = i
+                            continue
+                        }
+                    }
+                }
+                seg_start = i + (1 as i64)
+            }
+        }
+        i = i + (1 as i64)
+    }
+    if seen_double {
+        if (lcnt + rcnt) >= 8 {
+            let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("too many IPv6 groups with '::'"));
+            return er
+        }
+    } else {
+        if lcnt != 8 {
+            let er: Result<Ipv6Address, NetworkError> = Result::Err(net_err_invalid_addr("expected 8 IPv6 groups"));
+            return er
+        }
+    }
+    let mut octs: [u8; 16] = [
+        0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8,
+        0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8, 0 as u8,
+    ];
+    let mut g: i32 = 0;
+    while g < lcnt {
+        octs[g * 2] = ((left[g] >> (8 as u16)) & (255 as u16)) as u8
+        octs[(g * 2) + 1] = (left[g] & (255 as u16)) as u8
+        g = g + 1
+    }
+    let rstart = 8 - rcnt;
+    let mut rg: i32 = 0;
+    while rg < rcnt {
+        let idx = (rstart + rg) * 2;
+        octs[idx] = ((right[rg] >> (8 as u16)) & (255 as u16)) as u8
+        octs[idx + 1] = (right[rg] & (255 as u16)) as u8
+        rg = rg + 1
+    }
+    let ok: Result<Ipv6Address, NetworkError> = Result::Ok(Ipv6Address { octets: octs });
+    return ok
+}
+
+pub fun ip_parse(s: &str) {
+    if str_contains(s, &":") {
+        return match ipv6_parse(s) {
+            Result::Ok(v6) => { let ok: Result<IpAddress, NetworkError> = Result::Ok(IpAddress::V6(v6)); ok },
+            Result::Err(e) => { let er: Result<IpAddress, NetworkError> = Result::Err(e); er },
+        }
+    }
+    return match ipv4_parse(s) {
+        Result::Ok(v4) => { let ok: Result<IpAddress, NetworkError> = Result::Ok(IpAddress::V4(v4)); ok },
+        Result::Err(e) => { let er: Result<IpAddress, NetworkError> = Result::Err(e); er },
+    }
+}
+
+pub fun ipv4_format(addr: &Ipv4Address) {
+    let a = u8_to_string((*addr).octets[0]);
+    let b = u8_to_string((*addr).octets[1]);
+    let c = u8_to_string((*addr).octets[2]);
+    let d = u8_to_string((*addr).octets[3]);
+    let dot = ".";
+    let mut out = str_concat(&a, &dot);
+    out = str_concat(&out, &b)
+    out = str_concat(&out, &dot)
+    out = str_concat(&out, &c)
+    out = str_concat(&out, &dot)
+    return str_concat(&out, &d)
+}
+
+fun u16_hex_str(val: u16) {
+    if val == (0 as u16) { return "0" }
+    let digits = "0123456789abcdef";
+    let mut tmp = val;
+    let mut out: str = "";
+    while tmp > (0 as u16) {
+        let idx = (tmp & (15 as u16)) as i64;
+        let ch = str_slice(&digits, idx, idx + (1 as i64));
+        out = str_concat(&ch, &out)
+        tmp = tmp >> (4 as u16)
+    }
+    return out
+}
+
+pub fun ipv6_format(addr: &Ipv6Address) {
+    let mut out: str = "";
+    let colon = ":";
+    let mut g: i32 = 0;
+    while g < 8 {
+        if g > 0 {
+            out = str_concat(&out, &colon)
+        }
+        let hi = (*addr).octets[g * 2] as u16;
+        let lo = (*addr).octets[(g * 2) + 1] as u16;
+        let h = u16_hex_str((hi << (8 as u16)) | lo);
+        out = str_concat(&out, &h)
+        g = g + 1
+    }
+    return out
+}
+
+pub fun ip_format(ip: &IpAddress) {
+    return match *ip {
+        IpAddress::V4(v4) => ipv4_format(&v4),
+        IpAddress::V6(v6) => ipv6_format(&v6),
+    }
+}
+
+pub fun socket_addr_format(sa: &SocketAddress) {
+    let p = i32_to_string((*sa).port);
+    let colon = ":";
+    return match (*sa).ip {
+        IpAddress::V4(v4) => {
+            let ip_s = ipv4_format(&v4);
+            let tmp = str_concat(&ip_s, &colon);
+            str_concat(&tmp, &p)
+        },
+        IpAddress::V6(v6) => {
+            let ip_s = ipv6_format(&v6);
+            let lbr = "[";
+            let rbr = "]:";
+            let mut tmp = str_concat(&lbr, &ip_s);
+            tmp = str_concat(&tmp, &rbr)
+            str_concat(&tmp, &p)
+        },
+    }
+}

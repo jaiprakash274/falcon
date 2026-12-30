@@ -1,0 +1,1569 @@
+// core.http: zero-GC, zero-heap HTTP/1.1 types, strict parser, client, and server.
+// Reuses `core.net`, `core.dns`, `core.tcp`, `core.bytes`, `core.buffer`, `core.string`, and `core.strconv`.
+//
+// Security & scope notes:
+// - HTTPS/TLS is NOT implemented yet; `https://` URLs cleanly return `HttpErrorKind::TlsUnsupported`.
+// - All header blocks, header counts, URLs, chunks, and bodies are strictly bounded.
+// - Rejects bare CR/LF in header blocks, invalid token characters, header value control chars,
+//   conflicting `Content-Length` headers, ambiguous `Content-Length` + `Transfer-Encoding` framing,
+//   integer overflows, and truncated/incomplete messages.
+// - Header names are compared ASCII case-insensitively.
+import core.net
+import core.dns
+import core.tcp
+import core.bytes
+import core.buffer
+import core.string
+import core.strconv
+import core.array
+import core.option
+import core.result
+import core.error
+
+pub const HTTP_MAX_HEADER_BYTES: i64 = 32768
+pub const HTTP_MAX_HEADERS: i64 = 100
+pub const HTTP_MAX_BODY_BYTES: i64 = 16777216
+pub const HTTP_MAX_URL_BYTES: i64 = 8192
+pub const HTTP_MAX_CHUNK_BYTES: i64 = 16777216
+
+pub enum HttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+pub enum HttpVersion {
+    Http10,
+    Http11,
+}
+
+pub struct HttpStatus {
+    code: i32,
+    reason: str,
+}
+
+pub struct HttpHeader {
+    name: str,
+    value: str,
+}
+
+pub struct HttpHeaders {
+    items: DynArr<HttpHeader>,
+}
+
+pub struct HttpRequest {
+    method: HttpMethod,
+    target: str,
+    version: HttpVersion,
+    headers: HttpHeaders,
+    body: DynArr<u8>,
+}
+
+pub struct HttpResponse {
+    version: HttpVersion,
+    status: HttpStatus,
+    headers: HttpHeaders,
+    body: DynArr<u8>,
+}
+
+pub enum HttpErrorKind {
+    InvalidUrl,
+    UnsupportedScheme,
+    TlsUnsupported,
+    MalformedRequest,
+    MalformedResponse,
+    InvalidMethod,
+    InvalidVersion,
+    InvalidStatus,
+    InvalidHeader,
+    HeaderTooLarge,
+    TooManyHeaders,
+    BodyTooLarge,
+    ChunkTooLarge,
+    InvalidContentLength,
+    AmbiguousFraming,
+    InvalidChunkedEncoding,
+    Incomplete,
+    Network,
+    Timeout,
+}
+
+pub struct HttpError {
+    kind: HttpErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub struct HttpUrl {
+    host: str,
+    port: i32,
+    target: str,
+    is_ipv6: bool,
+}
+
+pub struct HttpServer {
+    listener: TcpListener,
+}
+
+pub fun http_err(kind: HttpErrorKind, code: i32, msg: str) {
+    return HttpError { kind: kind, code: code, message: msg }
+}
+
+pub fun http_err_from_net(ne: NetworkError) {
+    let is_timeout = match ne.kind {
+        NetworkErrorKind::ConnectionTimeout => true,
+        NetworkErrorKind::ReadTimeout => true,
+        NetworkErrorKind::WriteTimeout => true,
+        _ => false,
+    };
+    if is_timeout {
+        return HttpError { kind: HttpErrorKind::Timeout, code: ne.code, message: ne.message }
+    }
+    return HttpError { kind: HttpErrorKind::Network, code: ne.code, message: ne.message }
+}
+
+fun ok_http_bool() {
+    let ok: Result<bool, HttpError> = Result::Ok(true);
+    return ok
+}
+
+fun err_http_bool(e: HttpError) {
+    let er: Result<bool, HttpError> = Result::Err(e);
+    return er
+}
+
+// --- Method / Version / Status Helpers ---
+
+pub fun http_method_as_str(m: HttpMethod) {
+    return match m {
+        HttpMethod::Get => "GET",
+        HttpMethod::Post => "POST",
+        HttpMethod::Put => "PUT",
+        HttpMethod::Patch => "PATCH",
+        HttpMethod::Delete => "DELETE",
+        HttpMethod::Head => "HEAD",
+        HttpMethod::Options => "OPTIONS",
+    }
+}
+
+pub fun http_method_parse(s: &str) {
+    if str_eq(s, &"GET") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Get); return ok }
+    if str_eq(s, &"POST") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Post); return ok }
+    if str_eq(s, &"PUT") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Put); return ok }
+    if str_eq(s, &"PATCH") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Patch); return ok }
+    if str_eq(s, &"DELETE") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Delete); return ok }
+    if str_eq(s, &"HEAD") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Head); return ok }
+    if str_eq(s, &"OPTIONS") { let ok: Result<HttpMethod, HttpError> = Result::Ok(HttpMethod::Options); return ok }
+    let er: Result<HttpMethod, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidMethod, err_invalid(), "unsupported HTTP method"));
+    return er
+}
+
+pub fun http_method_is_head(m: HttpMethod) {
+    return match m {
+        HttpMethod::Head => true,
+        _ => false,
+    }
+}
+
+pub fun http_version_as_str(v: HttpVersion) {
+    return match v {
+        HttpVersion::Http10 => "HTTP/1.0",
+        HttpVersion::Http11 => "HTTP/1.1",
+    }
+}
+
+fun http_version_parse(s: &str) {
+    if str_eq(s, &"HTTP/1.1") { let ok: Result<HttpVersion, HttpError> = Result::Ok(HttpVersion::Http11); return ok }
+    if str_eq(s, &"HTTP/1.0") { let ok: Result<HttpVersion, HttpError> = Result::Ok(HttpVersion::Http10); return ok }
+    let er: Result<HttpVersion, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidVersion, err_invalid(), "unsupported HTTP version"));
+    return er
+}
+
+pub fun http_status_reason_default(code: i32) {
+    if code == 200 { return "OK" }
+    if code == 201 { return "Created" }
+    if code == 204 { return "No Content" }
+    if code == 301 { return "Moved Permanently" }
+    if code == 302 { return "Found" }
+    if code == 304 { return "Not Modified" }
+    if code == 400 { return "Bad Request" }
+    if code == 401 { return "Unauthorized" }
+    if code == 403 { return "Forbidden" }
+    if code == 404 { return "Not Found" }
+    if code == 405 { return "Method Not Allowed" }
+    if code == 408 { return "Request Timeout" }
+    if code == 413 { return "Payload Too Large" }
+    if code == 500 { return "Internal Server Error" }
+    if code == 501 { return "Not Implemented" }
+    if code == 503 { return "Service Unavailable" }
+    return "Status"
+}
+
+pub fun http_status_new(code: i32, reason: str) {
+    return HttpStatus { code: code, reason: reason }
+}
+
+// --- Byte / ASCII Helpers ---
+
+pub fun http_bytes_from_str(s: &str) {
+    let n = str_len(s);
+    let mut out = dyn_empty<u8>();
+    if n > (0 as i64) {
+        let _rc = rt_bytes_write_str(&mut out, 0 as i64, s);
+    }
+    return out
+}
+
+pub fun http_bytes_to_str(data: &DynArr<u8>) {
+    return bytes_to_utf8_str(data, 0 as i64, dyn_len<u8>(data))
+}
+
+fun push_str_bytes(dst: &mut DynArr<u8>, s: &str) {
+    let n = str_len(s);
+    if n > (0 as i64) {
+        let mut arr = *dst;
+        let cur = dyn_len<u8>(&arr);
+        let _rc = rt_bytes_write_str(&mut arr, cur, s);
+        *dst = arr
+    }
+}
+
+fun push_all_bytes(dst: &mut DynArr<u8>, src: &DynArr<u8>, start: i64, len: i64) {
+    if len > (0 as i64) {
+        let mut arr = *dst;
+        let cur = dyn_len<u8>(&arr);
+        let _rc = dyn_copy_range<u8>(&mut arr, cur, src, start, len);
+        *dst = arr
+    }
+}
+
+fun ascii_lower(b: i32) {
+    if b >= 65 && b <= 90 { return b + 32 }
+    return b
+}
+
+pub fun http_eq_ignore_ascii_case(a: &str, b: &str) {
+    let la = str_len(a);
+    let lb = str_len(b);
+    if la != lb { return false }
+    let mut i: i64 = 0;
+    while i < la {
+        if ascii_lower(str_byte_at(a, i)) != ascii_lower(str_byte_at(b, i)) {
+            return false
+        }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+fun is_tchar(b: i32) {
+    if b >= 48 && b <= 57 { return true }
+    if b >= 65 && b <= 90 { return true }
+    if b >= 97 && b <= 122 { return true }
+    if b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 { return true }
+    if b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 { return true }
+    if b == 96 || b == 124 || b == 126 { return true }
+    return false
+}
+
+pub fun http_header_name_is_valid(name: &str) {
+    let n = str_len(name);
+    if n == (0 as i64) { return false }
+    let mut i: i64 = 0;
+    while i < n {
+        if !is_tchar(str_byte_at(name, i)) {
+            return false
+        }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+pub fun http_header_value_is_valid(value: &str) {
+    let n = str_len(value);
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(value, i);
+        if b == 0 || b == 10 || b == 13 || b == 127 {
+            return false
+        }
+        if b < 32 {
+            if b != 9 {
+                return false
+            }
+        }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+fun trim_ows_range(data: &DynArr<u8>, start: i64, end: i64) {
+    let mut s = start;
+    let mut e = end;
+    while s < e {
+        let b = dyn_get<u8>(data, s) as i32;
+        if b == 32 || b == 9 { s = s + (1 as i64) } else { break }
+    }
+    while e > s {
+        let b = dyn_get<u8>(data, e - (1 as i64)) as i32;
+        if b == 32 || b == 9 { e = e - (1 as i64) } else { break }
+    }
+    return bytes_to_utf8_str(data, s, e - s)
+}
+
+fun target_is_safe(target: &str) {
+    let n = str_len(target);
+    if n == (0 as i64) { return false }
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(target, i);
+        if b <= 32 || b == 127 { return false }
+        i = i + (1 as i64)
+    }
+    return true
+}
+
+// --- Headers ---
+
+pub fun http_headers_new() {
+    return HttpHeaders { items: dyn_empty<HttpHeader>() }
+}
+
+pub fun http_headers_len(headers: &HttpHeaders) {
+    return dyn_len<HttpHeader>(&(*headers).items)
+}
+
+pub fun http_headers_add(headers: &mut HttpHeaders, name: str, value: str) {
+    if !http_header_name_is_valid(&name) {
+        return err_http_bool(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid HTTP header name"))
+    }
+    if !http_header_value_is_valid(&value) {
+        return err_http_bool(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid HTTP header value"))
+    }
+    let mut h = *headers;
+    if dyn_len<HttpHeader>(&h.items) >= HTTP_MAX_HEADERS {
+        return err_http_bool(http_err(HttpErrorKind::TooManyHeaders, err_full(), "HTTP header count exceeds limit"))
+    }
+    h.items = dyn_push<HttpHeader>(h.items, HttpHeader { name: name, value: value })
+    *headers = h
+    return ok_http_bool()
+}
+
+pub fun http_headers_set(headers: &mut HttpHeaders, name: str, value: str) {
+    if !http_header_name_is_valid(&name) {
+        return err_http_bool(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid HTTP header name"))
+    }
+    if !http_header_value_is_valid(&value) {
+        return err_http_bool(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid HTTP header value"))
+    }
+    let h = *headers;
+    let n = dyn_len<HttpHeader>(&h.items);
+    let mut next_items = dyn_empty<HttpHeader>();
+    let mut replaced = false;
+    let mut i: i64 = 0;
+    while i < n {
+        let item = dyn_get<HttpHeader>(&h.items, i);
+        if http_eq_ignore_ascii_case(&item.name, &name) {
+            if !replaced {
+                let nm_copy = str_slice(&name, 0 as i64, str_len(&name));
+                let val_copy = str_slice(&value, 0 as i64, str_len(&value));
+                next_items = dyn_push<HttpHeader>(next_items, HttpHeader { name: nm_copy, value: val_copy })
+                replaced = true
+            }
+        } else {
+            next_items = dyn_push<HttpHeader>(next_items, item)
+        }
+        i = i + (1 as i64)
+    }
+    if !replaced {
+        if n >= HTTP_MAX_HEADERS {
+            return err_http_bool(http_err(HttpErrorKind::TooManyHeaders, err_full(), "HTTP header count exceeds limit"))
+        }
+        next_items = dyn_push<HttpHeader>(next_items, HttpHeader { name: name, value: value })
+    }
+    *headers = HttpHeaders { items: next_items }
+    return ok_http_bool()
+}
+
+pub fun http_headers_get(headers: &HttpHeaders, name: &str) {
+    let n = dyn_len<HttpHeader>(&(*headers).items);
+    let mut i: i64 = 0;
+    while i < n {
+        let item = dyn_get<HttpHeader>(&(*headers).items, i);
+        if http_eq_ignore_ascii_case(&item.name, name) {
+            let ok: Option<str> = Option::Some(item.value);
+            return ok
+        }
+        i = i + (1 as i64)
+    }
+    let none: Option<str> = Option::None;
+    return none
+}
+
+pub fun http_headers_get_all(headers: &HttpHeaders, name: &str) {
+    let n = dyn_len<HttpHeader>(&(*headers).items);
+    let mut out = dyn_empty<str>();
+    let mut i: i64 = 0;
+    while i < n {
+        let item = dyn_get<HttpHeader>(&(*headers).items, i);
+        if http_eq_ignore_ascii_case(&item.name, name) {
+            out = dyn_push<str>(out, item.value)
+        }
+        i = i + (1 as i64)
+    }
+    return out
+}
+
+pub fun http_headers_contains(headers: &HttpHeaders, name: &str) {
+    return match http_headers_get(headers, name) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+pub fun http_is_keep_alive(version: HttpVersion, headers: &HttpHeaders) {
+    let default_ka = match version {
+        HttpVersion::Http11 => true,
+        HttpVersion::Http10 => false,
+    };
+    let conn_vals = http_headers_get_all(headers, &"Connection");
+    let n = dyn_len<str>(&conn_vals);
+    let mut has_keep_alive = false;
+    let mut i: i64 = 0;
+    while i < n {
+        let v = dyn_get<str>(&conn_vals, i);
+        if http_eq_ignore_ascii_case(&v, &"close") { return false }
+        if http_eq_ignore_ascii_case(&v, &"keep-alive") { has_keep_alive = true }
+        // Comma-separated tokens (simple linear token scan).
+        let vn = str_len(&v);
+        let mut s: i64 = 0;
+        let mut j: i64 = 0;
+        while j <= vn {
+            let at_end = j == vn;
+            let at_comma = if !at_end { str_byte_at(&v, j) == 44 } else { false };
+            if at_end || at_comma {
+                let raw_tok = str_slice(&v, s, j);
+                let tok = str_trim(&raw_tok);
+                if http_eq_ignore_ascii_case(&tok, &"close") { return false }
+                if http_eq_ignore_ascii_case(&tok, &"keep-alive") { has_keep_alive = true }
+                s = j + (1 as i64)
+            }
+            j = j + (1 as i64)
+        }
+        i = i + (1 as i64)
+    }
+    if has_keep_alive { return true }
+    return default_ka
+}
+
+// --- URL Parsing ---
+
+fun parse_url_port(s: &str) {
+    let n = str_len(s);
+    if n == (0 as i64) || n > (5 as i64) {
+        let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "invalid URL port"));
+        return er
+    }
+    let mut val: i32 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b < 48 || b > 57 {
+            let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "non-digit in URL port"));
+            return er
+        }
+        val = (val * 10) + (b - 48)
+        i = i + (1 as i64)
+    }
+    if val <= 0 || val > 65535 {
+        let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "URL port out of range 1..65535"));
+        return er
+    }
+    let ok: Result<i32, HttpError> = Result::Ok(val);
+    return ok
+}
+
+pub fun http_parse_url(url: &str) {
+    let n = str_len(url);
+    if n == (0 as i64) || n > HTTP_MAX_URL_BYTES {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "URL empty or exceeds HTTP_MAX_URL_BYTES"));
+        return er
+    }
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(url, i);
+        if b <= 32 || b == 127 {
+            let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "URL contains whitespace or control character"));
+            return er
+        }
+        i = i + (1 as i64)
+    }
+    let scheme_end = str_find(url, &"://");
+    if scheme_end <= (0 as i64) {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "URL missing scheme separator '://'"));
+        return er
+    }
+    let scheme = str_slice(url, 0 as i64, scheme_end);
+    if http_eq_ignore_ascii_case(&scheme, &"https") {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::TlsUnsupported, err_invalid(), "HTTPS/TLS is not supported yet (no TLS backend)"));
+        return er
+    }
+    if !http_eq_ignore_ascii_case(&scheme, &"http") {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::UnsupportedScheme, err_invalid(), "only http:// URLs are supported"));
+        return er
+    }
+    let rest_start = scheme_end + (3 as i64);
+    // Strip fragment '#' if present.
+    let mut rest_end = n;
+    let mut fi = rest_start;
+    while fi < n {
+        if str_byte_at(url, fi) == 35 { rest_end = fi; break }
+        fi = fi + (1 as i64)
+    }
+    let mut path_start = rest_end;
+    let mut pi = rest_start;
+    while pi < rest_end {
+        let b = str_byte_at(url, pi);
+        if b == 47 || b == 63 { path_start = pi; break }
+        pi = pi + (1 as i64)
+    }
+    let auth_end = path_start;
+    if auth_end <= rest_start {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "URL missing host"));
+        return er
+    }
+    let mut host: str = "";
+    let mut port: i32 = 80;
+    let mut is_ipv6 = false;
+    if str_byte_at(url, rest_start) == 91 {
+        // Bracketed IPv6 literal: [::1]:8080
+        let mut close_idx: i64 = -1;
+        let mut bi = rest_start + (1 as i64);
+        while bi < auth_end {
+            if str_byte_at(url, bi) == 93 { close_idx = bi; break }
+            bi = bi + (1 as i64)
+        }
+        if close_idx <= (rest_start + (1 as i64)) {
+            let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "malformed IPv6 host in URL"));
+            return er
+        }
+        host = str_slice(url, rest_start + (1 as i64), close_idx)
+        is_ipv6 = true
+        if (close_idx + (1 as i64)) < auth_end {
+            if str_byte_at(url, close_idx + (1 as i64)) != 58 {
+                let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "unexpected characters after IPv6 literal"));
+                return er
+            }
+            let pstr = str_slice(url, close_idx + (2 as i64), auth_end);
+            match parse_url_port(&pstr) {
+                Result::Ok(p) => { port = p },
+                Result::Err(e) => { let er: Result<HttpUrl, HttpError> = Result::Err(e); return er },
+            }
+        }
+    } else {
+        let mut colon_idx: i64 = -1;
+        let mut hi = rest_start;
+        while hi < auth_end {
+            let b = str_byte_at(url, hi);
+            if b == 58 {
+                if colon_idx >= (0 as i64) {
+                    let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "multiple ':' in URL authority"));
+                    return er
+                }
+                colon_idx = hi
+            }
+            if b == 64 {
+                let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "userinfo in URL is not supported"));
+                return er
+            }
+            hi = hi + (1 as i64)
+        }
+        if colon_idx >= (0 as i64) {
+            host = str_slice(url, rest_start, colon_idx)
+            let pstr = str_slice(url, colon_idx + (1 as i64), auth_end);
+            match parse_url_port(&pstr) {
+                Result::Ok(p) => { port = p },
+                Result::Err(e) => { let er: Result<HttpUrl, HttpError> = Result::Err(e); return er },
+            }
+        } else {
+            host = str_slice(url, rest_start, auth_end)
+        }
+    }
+    if str_len(&host) == (0 as i64) {
+        let er: Result<HttpUrl, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidUrl, err_invalid(), "empty host in URL"));
+        return er
+    }
+    let mut target: str = "/";
+    if path_start < rest_end {
+        if str_byte_at(url, path_start) == 63 {
+            let q = str_slice(url, path_start, rest_end);
+            let slash = "/";
+            target = str_concat(&slash, &q)
+        } else {
+            target = str_slice(url, path_start, rest_end)
+        }
+    }
+    let ok: Result<HttpUrl, HttpError> = Result::Ok(HttpUrl { host: host, port: port, target: target, is_ipv6: is_ipv6 });
+    return ok
+}
+
+// --- HTTP/1.1 Parser Internals ---
+
+// Finds `\r\n\r\n`, returning the start offset of `\r\n\r\n`, or:
+// -1 if incomplete (within limit), -2 if header block exceeds `HTTP_MAX_HEADER_BYTES`,
+// -3 if bare CR/LF is found inside the header block.
+fun find_header_end(raw: &DynArr<u8>) {
+    let n = dyn_len<u8>(raw);
+    let scan_limit = if n < (HTTP_MAX_HEADER_BYTES + (4 as i64)) { n } else { HTTP_MAX_HEADER_BYTES + (4 as i64) };
+    let mut i: i64 = 0;
+    while i < scan_limit {
+        let b = dyn_get<u8>(raw, i) as i32;
+        if b == 10 {
+            return -3 as i64
+        }
+        if b == 13 {
+            if (i + (1 as i64)) >= n {
+                if n > HTTP_MAX_HEADER_BYTES { return -2 as i64 }
+                return -1 as i64
+            }
+            if (dyn_get<u8>(raw, i + (1 as i64)) as i32) != 10 {
+                return -3 as i64
+            }
+            if (i + (3 as i64)) < n {
+                let b2 = dyn_get<u8>(raw, i + (2 as i64)) as i32;
+                let b3 = dyn_get<u8>(raw, i + (3 as i64)) as i32;
+                if b2 == 13 && b3 == 10 {
+                    if i > HTTP_MAX_HEADER_BYTES { return -2 as i64 }
+                    return i
+                }
+            } else if i == (0 as i64) {
+                return -3 as i64
+            }
+            i = i + (2 as i64)
+            continue
+        }
+        i = i + (1 as i64)
+    }
+    if n > HTTP_MAX_HEADER_BYTES { return -2 as i64 }
+    return -1 as i64
+}
+
+fun find_crlf(raw: &DynArr<u8>, start: i64, end: i64) {
+    let mut i = start;
+    while (i + (1 as i64)) < end {
+        let b0 = dyn_get<u8>(raw, i) as i32;
+        let b1 = dyn_get<u8>(raw, i + (1 as i64)) as i32;
+        if b0 == 13 && b1 == 10 { return i }
+        i = i + (1 as i64)
+    }
+    return -1 as i64
+}
+
+fun parse_strict_nonneg_i64(s: &str, max_val: i64) {
+    let n = str_len(s);
+    if n == (0 as i64) {
+        let er: Result<i64, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidContentLength, err_invalid(), "empty Content-Length"));
+        return er
+    }
+    let mut acc: i64 = 0;
+    let mut i: i64 = 0;
+    while i < n {
+        let b = str_byte_at(s, i);
+        if b < 48 || b > 57 {
+            let er: Result<i64, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidContentLength, err_invalid(), "non-digit in Content-Length"));
+            return er
+        }
+        let d = (b - 48) as i64;
+        if acc > ((max_val - d) / (10 as i64)) {
+            let er: Result<i64, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "Content-Length exceeds limit or overflows"));
+            return er
+        }
+        acc = (acc * (10 as i64)) + d
+        i = i + (1 as i64)
+    }
+    let ok: Result<i64, HttpError> = Result::Ok(acc);
+    return ok
+}
+
+fun parse_headers_block(raw: &DynArr<u8>, start: i64, header_end: i64) {
+    let mut headers = http_headers_new();
+    let mut pos = start;
+    while pos < header_end {
+        let le = find_crlf(raw, pos, header_end + (2 as i64));
+        if le < pos {
+            let er: Result<HttpHeaders, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "missing CRLF in header line"));
+            return er
+        }
+        if le == pos {
+            break
+        }
+        let mut colon: i64 = -1;
+        let mut ci = pos;
+        while ci < le {
+            if (dyn_get<u8>(raw, ci) as i32) == 58 { colon = ci; break }
+            ci = ci + (1 as i64)
+        }
+        if colon <= pos {
+            let er: Result<HttpHeaders, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "header line missing ':' separator"));
+            return er
+        }
+        let name_res = bytes_to_utf8_str(raw, pos, colon - pos);
+        let mut name: str = "";
+        match name_res {
+            Result::Ok(s) => { name = s },
+            Result::Err(_) => {
+                let er: Result<HttpHeaders, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "non-UTF-8 header name"));
+                return er
+            },
+        }
+        if !http_header_name_is_valid(&name) {
+            let er: Result<HttpHeaders, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid character in header name"));
+            return er
+        }
+        let val_res = trim_ows_range(raw, colon + (1 as i64), le);
+        let mut value: str = "";
+        match val_res {
+            Result::Ok(s) => { value = s },
+            Result::Err(_) => {
+                let er: Result<HttpHeaders, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "non-UTF-8 header value"));
+                return er
+            },
+        }
+        match http_headers_add(&mut headers, name, value) {
+            Result::Ok(_) => {},
+            Result::Err(e) => {
+                let er: Result<HttpHeaders, HttpError> = Result::Err(e);
+                return er
+            },
+        }
+        pos = le + (2 as i64)
+    }
+    let ok: Result<HttpHeaders, HttpError> = Result::Ok(headers);
+    return ok
+}
+
+fun hex_val_http(b: i32) {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return (b - 65) + 10 }
+    if b >= 97 && b <= 102 { return (b - 97) + 10 }
+    return -1
+}
+
+fun decode_chunked_body(raw: &DynArr<u8>, body_start: i64) {
+    let n = dyn_len<u8>(raw);
+    let mut pos = body_start;
+    let mut out = dyn_empty<u8>();
+    while true {
+        if pos >= n {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete chunked body"));
+            return er
+        }
+        let le = find_crlf(raw, pos, n);
+        if le < (0 as i64) {
+            // Reject bare LF before CRLF.
+            let mut si = pos;
+            while si < n {
+                let sb = dyn_get<u8>(raw, si) as i32;
+                if sb == 10 {
+                    let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "bare LF in chunk size line"));
+                    return er
+                }
+                si = si + (1 as i64)
+            }
+            if (n - pos) > (4096 as i64) {
+                let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "chunk size line too long"));
+                return er
+            }
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete chunk size line"));
+            return er
+        }
+        // Parse hex size up to ';' extension or end of line.
+        let mut size_end = le;
+        let mut xi = pos;
+        while xi < le {
+            if (dyn_get<u8>(raw, xi) as i32) == 59 { size_end = xi; break }
+            xi = xi + (1 as i64)
+        }
+        if size_end == pos {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "empty chunk size"));
+            return er
+        }
+        let mut chunk_len: i64 = 0;
+        let mut hi = pos;
+        while hi < size_end {
+            let hv = hex_val_http(dyn_get<u8>(raw, hi) as i32);
+            if hv < 0 {
+                let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "invalid hex digit in chunk size"));
+                return er
+            }
+            let hv64 = hv as i64;
+            if chunk_len > ((HTTP_MAX_CHUNK_BYTES - hv64) / (16 as i64)) {
+                let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::ChunkTooLarge, err_overflow(), "chunk size exceeds limit"));
+                return er
+            }
+            chunk_len = (chunk_len * (16 as i64)) + hv64
+            hi = hi + (1 as i64)
+        }
+        pos = le + (2 as i64)
+        if chunk_len == (0 as i64) {
+            // Require terminating CRLF (allow bounded valid trailer lines before empty line).
+            if (pos + (1 as i64)) >= n {
+                let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete chunked terminator"));
+                return er
+            }
+            let mut trailer_bytes: i64 = 0;
+            while true {
+                let tle = find_crlf(raw, pos, n);
+                if tle < (0 as i64) {
+                    let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete chunked trailer"));
+                    return er
+                }
+                if tle == pos {
+                    let ok: Result<DynArr<u8>, HttpError> = Result::Ok(out);
+                    return ok
+                }
+                trailer_bytes = trailer_bytes + (tle - pos) + (2 as i64)
+                if trailer_bytes > HTTP_MAX_HEADER_BYTES {
+                    let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::HeaderTooLarge, err_full(), "chunked trailers exceed limit"));
+                    return er
+                }
+                pos = tle + (2 as i64)
+            }
+        }
+        let cur_len = dyn_len<u8>(&out);
+        if chunk_len > (HTTP_MAX_BODY_BYTES - cur_len) {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "chunked body exceeds HTTP_MAX_BODY_BYTES"));
+            return er
+        }
+        if (n - pos) < (chunk_len + (2 as i64)) {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete chunk payload"));
+            return er
+        }
+        push_all_bytes(&mut out, raw, pos, chunk_len)
+        pos = pos + chunk_len
+        if (dyn_get<u8>(raw, pos) as i32) != 13 || (dyn_get<u8>(raw, pos + (1 as i64)) as i32) != 10 {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "missing CRLF after chunk payload"));
+            return er
+        }
+        pos = pos + (2 as i64)
+    }
+    let ok: Result<DynArr<u8>, HttpError> = Result::Ok(out);
+    return ok
+}
+
+// Inspects `Content-Length` and `Transfer-Encoding` headers with strict smuggling checks.
+// Returns `framing`: 0 = none, 1 = content-length (`out_len`), 2 = chunked.
+fun inspect_body_framing(headers: &HttpHeaders, out_cl: &mut i64) {
+    let cl_vals = http_headers_get_all(headers, &"Content-Length");
+    let te_vals = http_headers_get_all(headers, &"Transfer-Encoding");
+    let cl_cnt = dyn_len<str>(&cl_vals);
+    let te_cnt = dyn_len<str>(&te_vals);
+    if cl_cnt > (0 as i64) && te_cnt > (0 as i64) {
+        let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::AmbiguousFraming, err_invalid(), "both Content-Length and Transfer-Encoding present"));
+        return er
+    }
+    if te_cnt > (0 as i64) {
+        if te_cnt > (1 as i64) {
+            let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "multiple Transfer-Encoding headers unsupported"));
+            return er
+        }
+        let te = dyn_get<str>(&te_vals, 0 as i64);
+        if !http_eq_ignore_ascii_case(&te, &"chunked") {
+            let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidChunkedEncoding, err_invalid(), "unsupported Transfer-Encoding value"));
+            return er
+        }
+        *out_cl = 0 as i64
+        let ok: Result<i32, HttpError> = Result::Ok(2);
+        return ok
+    }
+    if cl_cnt > (0 as i64) {
+        let first_s = dyn_get<str>(&cl_vals, 0 as i64);
+        let mut expected: i64 = 0;
+        match parse_strict_nonneg_i64(&first_s, HTTP_MAX_BODY_BYTES) {
+            Result::Ok(v) => { expected = v },
+            Result::Err(e) => { let er: Result<i32, HttpError> = Result::Err(e); return er },
+        }
+        let mut i: i64 = 1;
+        while i < cl_cnt {
+            let next_s = dyn_get<str>(&cl_vals, i);
+            let mut next_v: i64 = 0;
+            match parse_strict_nonneg_i64(&next_s, HTTP_MAX_BODY_BYTES) {
+                Result::Ok(v) => { next_v = v },
+                Result::Err(e) => { let er: Result<i32, HttpError> = Result::Err(e); return er },
+            }
+            if next_v != expected {
+                let er: Result<i32, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidContentLength, err_invalid(), "conflicting Content-Length headers"));
+                return er
+            }
+            i = i + (1 as i64)
+        }
+        *out_cl = expected
+        let ok: Result<i32, HttpError> = Result::Ok(1);
+        return ok
+    }
+    *out_cl = 0 as i64
+    let ok: Result<i32, HttpError> = Result::Ok(0);
+    return ok
+}
+
+pub fun http_parse_request(raw: &DynArr<u8>) {
+    let header_end = find_header_end(raw);
+    if header_end == (-1 as i64) {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete HTTP request headers"));
+        return er
+    }
+    if header_end == (-2 as i64) {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::HeaderTooLarge, err_full(), "HTTP request headers exceed limit"));
+        return er
+    }
+    if header_end == (-3 as i64) {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "bare CR/LF in HTTP request headers"));
+        return er
+    }
+    let line_end = find_crlf(raw, 0 as i64, header_end + (2 as i64));
+    if line_end <= (0 as i64) {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "missing HTTP request line"));
+        return er
+    }
+    let mut sp1: i64 = -1;
+    let mut sp2: i64 = -1;
+    let mut i: i64 = 0;
+    while i < line_end {
+        let b = dyn_get<u8>(raw, i) as i32;
+        if b == 32 {
+            if sp1 < (0 as i64) { sp1 = i }
+            else if sp2 < (0 as i64) { sp2 = i }
+            else {
+                let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "too many spaces in HTTP request line"));
+                return er
+            }
+        }
+        i = i + (1 as i64)
+    }
+    if sp1 <= (0 as i64) || sp2 <= (sp1 + (1 as i64)) || (sp2 + (1 as i64)) >= line_end {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "malformed HTTP request line"));
+        return er
+    }
+    let mut m_str: str = "";
+    match bytes_to_utf8_str(raw, 0 as i64, sp1) {
+        Result::Ok(s) => { m_str = s },
+        Result::Err(_) => {
+            let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidMethod, err_invalid(), "non-UTF-8 HTTP method"));
+            return er
+        },
+    }
+    let mut method = HttpMethod::Get;
+    match http_method_parse(&m_str) {
+        Result::Ok(m) => { method = m },
+        Result::Err(e) => { let er: Result<HttpRequest, HttpError> = Result::Err(e); return er },
+    }
+    let mut target: str = "";
+    match bytes_to_utf8_str(raw, sp1 + (1 as i64), sp2 - (sp1 + (1 as i64))) {
+        Result::Ok(s) => { target = s },
+        Result::Err(_) => {
+            let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "non-UTF-8 request target"));
+            return er
+        },
+    }
+    if !target_is_safe(&target) {
+        let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "unsafe request target"));
+        return er
+    }
+    let mut ver_str: str = "";
+    match bytes_to_utf8_str(raw, sp2 + (1 as i64), line_end - (sp2 + (1 as i64))) {
+        Result::Ok(s) => { ver_str = s },
+        Result::Err(_) => {
+            let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidVersion, err_invalid(), "non-UTF-8 HTTP version"));
+            return er
+        },
+    }
+    let mut version = HttpVersion::Http11;
+    match http_version_parse(&ver_str) {
+        Result::Ok(v) => { version = v },
+        Result::Err(e) => { let er: Result<HttpRequest, HttpError> = Result::Err(e); return er },
+    }
+    let mut headers = http_headers_new();
+    match parse_headers_block(raw, line_end + (2 as i64), header_end) {
+        Result::Ok(h) => { headers = h },
+        Result::Err(e) => { let er: Result<HttpRequest, HttpError> = Result::Err(e); return er },
+    }
+    let mut cl: i64 = 0;
+    let mut framing: i32 = 0;
+    match inspect_body_framing(&headers, &mut cl) {
+        Result::Ok(f) => { framing = f },
+        Result::Err(e) => { let er: Result<HttpRequest, HttpError> = Result::Err(e); return er },
+    }
+    let body_start = header_end + (4 as i64);
+    let total = dyn_len<u8>(raw);
+    let mut body = dyn_empty<u8>();
+    if framing == 2 {
+        match decode_chunked_body(raw, body_start) {
+            Result::Ok(b) => { body = b },
+            Result::Err(e) => { let er: Result<HttpRequest, HttpError> = Result::Err(e); return er },
+        }
+    } else if framing == 1 {
+        if (total - body_start) < cl {
+            let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete HTTP request body"));
+            return er
+        }
+        push_all_bytes(&mut body, raw, body_start, cl)
+    }
+    let ok: Result<HttpRequest, HttpError> = Result::Ok(HttpRequest {
+        method: method,
+        target: target,
+        version: version,
+        headers: headers,
+        body: body,
+    });
+    return ok
+}
+
+pub fun http_parse_response_with_opts(raw: &DynArr<u8>, is_head: bool, eof_reached: bool) {
+    let header_end = find_header_end(raw);
+    if header_end == (-1 as i64) {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete HTTP response headers"));
+        return er
+    }
+    if header_end == (-2 as i64) {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::HeaderTooLarge, err_full(), "HTTP response headers exceed limit"));
+        return er
+    }
+    if header_end == (-3 as i64) {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedResponse, err_invalid(), "bare CR/LF in HTTP response headers"));
+        return er
+    }
+    let line_end = find_crlf(raw, 0 as i64, header_end + (2 as i64));
+    if line_end < (12 as i64) {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedResponse, err_invalid(), "malformed HTTP status line"));
+        return er
+    }
+    if (dyn_get<u8>(raw, 8 as i64) as i32) != 32 {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedResponse, err_invalid(), "expected space after HTTP version"));
+        return er
+    }
+    let mut ver_str: str = "";
+    match bytes_to_utf8_str(raw, 0 as i64, 8 as i64) {
+        Result::Ok(s) => { ver_str = s },
+        Result::Err(_) => {
+            let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidVersion, err_invalid(), "non-UTF-8 HTTP version"));
+            return er
+        },
+    }
+    let mut version = HttpVersion::Http11;
+    match http_version_parse(&ver_str) {
+        Result::Ok(v) => { version = v },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let d0 = dyn_get<u8>(raw, 9 as i64) as i32;
+    let d1 = dyn_get<u8>(raw, 10 as i64) as i32;
+    let d2 = dyn_get<u8>(raw, 11 as i64) as i32;
+    if d0 < 48 || d0 > 57 || d1 < 48 || d1 > 57 || d2 < 48 || d2 > 57 {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidStatus, err_invalid(), "HTTP status code must be 3 digits"));
+        return er
+    }
+    let code = ((d0 - 48) * 100) + ((d1 - 48) * 10) + (d2 - 48);
+    if code < 100 || code > 599 {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidStatus, err_invalid(), "HTTP status code out of range 100..599"));
+        return er
+    }
+    let mut reason: str = "";
+    if line_end > (12 as i64) {
+        if (dyn_get<u8>(raw, 12 as i64) as i32) != 32 {
+            let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidStatus, err_invalid(), "expected space after HTTP status code"));
+            return er
+        }
+        match bytes_to_utf8_str(raw, 13 as i64, line_end - (13 as i64)) {
+            Result::Ok(s) => { reason = s },
+            Result::Err(_) => {
+                let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedResponse, err_invalid(), "non-UTF-8 status reason phrase"));
+                return er
+            },
+        }
+    }
+    let mut headers = http_headers_new();
+    match parse_headers_block(raw, line_end + (2 as i64), header_end) {
+        Result::Ok(h) => { headers = h },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let mut cl: i64 = 0;
+    let mut framing: i32 = 0;
+    match inspect_body_framing(&headers, &mut cl) {
+        Result::Ok(f) => { framing = f },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let body_start = header_end + (4 as i64);
+    let total = dyn_len<u8>(raw);
+    let mut body = dyn_empty<u8>();
+    let no_body = is_head || code == 204 || code == 304 || (code >= 100 && code < 200);
+    if !no_body {
+        if framing == 2 {
+            match decode_chunked_body(raw, body_start) {
+                Result::Ok(b) => { body = b },
+                Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+            }
+        } else if framing == 1 {
+            if (total - body_start) < cl {
+                let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "incomplete HTTP response body"));
+                return er
+            }
+            push_all_bytes(&mut body, raw, body_start, cl)
+        } else {
+            if !eof_reached {
+                let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::Incomplete, err_empty(), "awaiting EOF for close-delimited response"));
+                return er
+            }
+            let rem = total - body_start;
+            if rem > HTTP_MAX_BODY_BYTES {
+                let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "response body exceeds HTTP_MAX_BODY_BYTES"));
+                return er
+            }
+            push_all_bytes(&mut body, raw, body_start, rem)
+        }
+    }
+    let ok: Result<HttpResponse, HttpError> = Result::Ok(HttpResponse {
+        version: version,
+        status: HttpStatus { code: code, reason: reason },
+        headers: headers,
+        body: body,
+    });
+    return ok
+}
+
+pub fun http_parse_response(raw: &DynArr<u8>) {
+    return http_parse_response_with_opts(raw, false, true)
+}
+
+// --- Formatting / Serialization ---
+
+pub fun http_response_new(code: i32, reason: str, body: DynArr<u8>, content_type: str) {
+    let mut headers = http_headers_new();
+    let cl_s = i64_to_string(dyn_len<u8>(&body));
+    let _r1 = http_headers_add(&mut headers, "Content-Length", cl_s);
+    if str_len(&content_type) > (0 as i64) {
+        let _r2 = http_headers_add(&mut headers, "Content-Type", content_type);
+    }
+    let _r3 = http_headers_add(&mut headers, "Connection", "close");
+    return HttpResponse {
+        version: HttpVersion::Http11,
+        status: HttpStatus { code: code, reason: reason },
+        headers: headers,
+        body: body,
+    }
+}
+
+pub fun http_format_request(req: &HttpRequest, host_header: &str) {
+    if !target_is_safe(&(*req).target) {
+        let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::MalformedRequest, err_invalid(), "unsafe request target"));
+        return er
+    }
+    if !http_header_value_is_valid(host_header) {
+        let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid Host header value"));
+        return er
+    }
+    let mut out = dyn_empty<u8>();
+    let m_s = http_method_as_str((*req).method);
+    let v_s = http_version_as_str((*req).version);
+    push_str_bytes(&mut out, &m_s)
+    out = dyn_push<u8>(out, 32 as u8)
+    push_str_bytes(&mut out, &(*req).target)
+    out = dyn_push<u8>(out, 32 as u8)
+    push_str_bytes(&mut out, &v_s)
+    out = dyn_push<u8>(out, 13 as u8)
+    out = dyn_push<u8>(out, 10 as u8)
+
+    if !http_headers_contains(&(*req).headers, &"Host") {
+        let hk = "Host: ";
+        push_str_bytes(&mut out, &hk)
+        push_str_bytes(&mut out, host_header)
+        out = dyn_push<u8>(out, 13 as u8)
+        out = dyn_push<u8>(out, 10 as u8)
+    }
+    let body_len = dyn_len<u8>(&(*req).body);
+    if body_len > (0 as i64) && !http_headers_contains(&(*req).headers, &"Content-Length") {
+        let clk = "Content-Length: ";
+        let clv = i64_to_string(body_len);
+        push_str_bytes(&mut out, &clk)
+        push_str_bytes(&mut out, &clv)
+        out = dyn_push<u8>(out, 13 as u8)
+        out = dyn_push<u8>(out, 10 as u8)
+    }
+    let hlen = dyn_len<HttpHeader>(&(*req).headers.items);
+    let mut i: i64 = 0;
+    while i < hlen {
+        let h = dyn_get<HttpHeader>(&(*req).headers.items, i);
+        if !http_header_name_is_valid(&h.name) || !http_header_value_is_valid(&h.value) {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid header in request"));
+            return er
+        }
+        push_str_bytes(&mut out, &h.name)
+        out = dyn_push<u8>(out, 58 as u8)
+        out = dyn_push<u8>(out, 32 as u8)
+        push_str_bytes(&mut out, &h.value)
+        out = dyn_push<u8>(out, 13 as u8)
+        out = dyn_push<u8>(out, 10 as u8)
+        i = i + (1 as i64)
+    }
+    out = dyn_push<u8>(out, 13 as u8)
+    out = dyn_push<u8>(out, 10 as u8)
+    push_all_bytes(&mut out, &(*req).body, 0 as i64, body_len)
+    let ok: Result<DynArr<u8>, HttpError> = Result::Ok(out);
+    return ok
+}
+
+pub fun http_format_response(resp: &HttpResponse) {
+    let mut out = dyn_empty<u8>();
+    let v_s = http_version_as_str((*resp).version);
+    let code_s = i32_to_string((*resp).status.code);
+    push_str_bytes(&mut out, &v_s)
+    out = dyn_push<u8>(out, 32 as u8)
+    push_str_bytes(&mut out, &code_s)
+    out = dyn_push<u8>(out, 32 as u8)
+    push_str_bytes(&mut out, &(*resp).status.reason)
+    out = dyn_push<u8>(out, 13 as u8)
+    out = dyn_push<u8>(out, 10 as u8)
+
+    let body_len = dyn_len<u8>(&(*resp).body);
+    if !http_headers_contains(&(*resp).headers, &"Content-Length") {
+        let clk = "Content-Length: ";
+        let clv = i64_to_string(body_len);
+        push_str_bytes(&mut out, &clk)
+        push_str_bytes(&mut out, &clv)
+        out = dyn_push<u8>(out, 13 as u8)
+        out = dyn_push<u8>(out, 10 as u8)
+    }
+    let hlen = dyn_len<HttpHeader>(&(*resp).headers.items);
+    let mut i: i64 = 0;
+    while i < hlen {
+        let h = dyn_get<HttpHeader>(&(*resp).headers.items, i);
+        if !http_header_name_is_valid(&h.name) || !http_header_value_is_valid(&h.value) {
+            let er: Result<DynArr<u8>, HttpError> = Result::Err(http_err(HttpErrorKind::InvalidHeader, err_invalid(), "invalid header in response"));
+            return er
+        }
+        push_str_bytes(&mut out, &h.name)
+        out = dyn_push<u8>(out, 58 as u8)
+        out = dyn_push<u8>(out, 32 as u8)
+        push_str_bytes(&mut out, &h.value)
+        out = dyn_push<u8>(out, 13 as u8)
+        out = dyn_push<u8>(out, 10 as u8)
+        i = i + (1 as i64)
+    }
+    out = dyn_push<u8>(out, 13 as u8)
+    out = dyn_push<u8>(out, 10 as u8)
+    push_all_bytes(&mut out, &(*resp).body, 0 as i64, body_len)
+    let ok: Result<DynArr<u8>, HttpError> = Result::Ok(out);
+    return ok
+}
+
+// --- HTTP/1.1 Client ---
+
+fun format_host_header(u: &HttpUrl) {
+    let is_default = (*u).port == 80;
+    if (*u).is_ipv6 {
+        let lbr = "[";
+        let rbr = "]";
+        let mut h = str_concat(&lbr, &(*u).host);
+        h = str_concat(&h, &rbr)
+        if is_default { return h }
+        let colon = ":";
+        let ps = i32_to_string((*u).port);
+        h = str_concat(&h, &colon)
+        return str_concat(&h, &ps)
+    }
+    if is_default { return str_slice(&(*u).host, 0 as i64, str_len(&(*u).host)) }
+    let colon = ":";
+    let ps = i32_to_string((*u).port);
+    let tmp = str_concat(&(*u).host, &colon);
+    return str_concat(&tmp, &ps)
+}
+
+fun resolve_http_targets(u: &HttpUrl) {
+    match ip_parse(&(*u).host) {
+        Result::Ok(ip) => {
+            let mut single = dyn_empty<IpAddress>();
+            single = dyn_push<IpAddress>(single, ip)
+            let ok: Result<DynArr<IpAddress>, HttpError> = Result::Ok(single);
+            return ok
+        },
+        Result::Err(_) => {},
+    }
+    return match dns_resolve(&(*u).host, 4) {
+        Result::Ok(list) => {
+            if dyn_len<IpAddress>(&list) == (0 as i64) {
+                let er: Result<DynArr<IpAddress>, HttpError> = Result::Err(http_err(HttpErrorKind::Network, err_not_found(), "DNS returned no addresses"));
+                er
+            } else {
+                let ok: Result<DynArr<IpAddress>, HttpError> = Result::Ok(list);
+                ok
+            }
+        },
+        Result::Err(ne) => {
+            let er: Result<DynArr<IpAddress>, HttpError> = Result::Err(http_err_from_net(ne));
+            er
+        },
+    }
+}
+
+pub fun http_request(method: HttpMethod, url: &str, extra_headers: &HttpHeaders, body: &DynArr<u8>, timeout_ms: i32) {
+    let mut parsed_url = HttpUrl { host: "", port: 80, target: "/", is_ipv6: false };
+    match http_parse_url(url) {
+        Result::Ok(u) => { parsed_url = u },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let body_len = dyn_len<u8>(body);
+    if body_len > HTTP_MAX_BODY_BYTES {
+        let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "request body exceeds HTTP_MAX_BODY_BYTES"));
+        return er
+    }
+    let mut req_headers = http_headers_new();
+    let en = dyn_len<HttpHeader>(&(*extra_headers).items);
+    let mut hi: i64 = 0;
+    while hi < en {
+        let item = dyn_get<HttpHeader>(&(*extra_headers).items, hi);
+        match http_headers_add(&mut req_headers, item.name, item.value) {
+            Result::Ok(_) => {},
+            Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+        }
+        hi = hi + (1 as i64)
+    }
+    if !http_headers_contains(&req_headers, &"Connection") {
+        let _rc = http_headers_add(&mut req_headers, "Connection", "close");
+    }
+    let mut body_copy = dyn_empty<u8>();
+    push_all_bytes(&mut body_copy, body, 0 as i64, body_len)
+    let req = HttpRequest {
+        method: method,
+        target: str_slice(&parsed_url.target, 0 as i64, str_len(&parsed_url.target)),
+        version: HttpVersion::Http11,
+        headers: req_headers,
+        body: body_copy,
+    };
+    let host_hdr = format_host_header(&parsed_url);
+    let mut wire = dyn_empty<u8>();
+    match http_format_request(&req, &host_hdr) {
+        Result::Ok(w) => { wire = w },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let mut addrs = dyn_empty<IpAddress>();
+    match resolve_http_targets(&parsed_url) {
+        Result::Ok(a) => { addrs = a },
+        Result::Err(e) => { let er: Result<HttpResponse, HttpError> = Result::Err(e); return er },
+    }
+    let mut stream = TcpStream { handle: 0 as i64, state: TCP_STATE_CLOSED };
+    let mut connected = false;
+    let mut last_err = http_err(HttpErrorKind::Network, err_io(), "unable to connect");
+    let ac = dyn_len<IpAddress>(&addrs);
+    let mut ai: i64 = 0;
+    while ai < ac {
+        let ip = dyn_get<IpAddress>(&addrs, ai);
+        let sa = SocketAddress { ip: ip, port: parsed_url.port };
+        match tcp_connect(&sa, timeout_ms) {
+            Result::Ok(s) => { stream = s; connected = true; break },
+            Result::Err(ne) => { last_err = http_err_from_net(ne) },
+        }
+        ai = ai + (1 as i64)
+    }
+    if !connected {
+        let er: Result<HttpResponse, HttpError> = Result::Err(last_err);
+        return er
+    }
+    if timeout_ms > 0 {
+        let _rt = tcp_set_read_timeout(&stream, timeout_ms);
+        let _wt = tcp_set_write_timeout(&stream, timeout_ms);
+    }
+    match tcp_write_all(&stream, &wire) {
+        Result::Ok(_) => {},
+        Result::Err(ne) => {
+            let _cl = tcp_close(&mut stream);
+            let er: Result<HttpResponse, HttpError> = Result::Err(http_err_from_net(ne));
+            return er
+        },
+    }
+    let is_head = http_method_is_head(method);
+    let max_wire = HTTP_MAX_HEADER_BYTES + HTTP_MAX_BODY_BYTES + (4096 as i64);
+    let mut buf = dyn_empty<u8>();
+    while true {
+        match tcp_read(&stream, 65536 as i64) {
+            Result::Ok(chunk) => {
+                let clen = dyn_len<u8>(&chunk);
+                if clen == (0 as i64) {
+                    let _cl = tcp_close(&mut stream);
+                    return http_parse_response_with_opts(&buf, is_head, true)
+                }
+                if (dyn_len<u8>(&buf) + clen) > max_wire {
+                    let _cl = tcp_close(&mut stream);
+                    let er: Result<HttpResponse, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "HTTP response exceeds maximum wire limit"));
+                    return er
+                }
+                push_all_bytes(&mut buf, &chunk, 0 as i64, clen)
+                match http_parse_response_with_opts(&buf, is_head, false) {
+                    Result::Ok(resp) => {
+                        let _cl = tcp_close(&mut stream);
+                        let ok: Result<HttpResponse, HttpError> = Result::Ok(resp);
+                        return ok
+                    },
+                    Result::Err(e) => {
+                        let keep_reading = match e.kind {
+                            HttpErrorKind::Incomplete => true,
+                            _ => false,
+                        };
+                        if !keep_reading {
+                            let _cl = tcp_close(&mut stream);
+                            let er: Result<HttpResponse, HttpError> = Result::Err(e);
+                            return er
+                        }
+                    },
+                }
+            },
+            Result::Err(ne) => {
+                let _cl = tcp_close(&mut stream);
+                let er: Result<HttpResponse, HttpError> = Result::Err(http_err_from_net(ne));
+                return er
+            },
+        }
+    }
+    let _cl = tcp_close(&mut stream);
+    return http_parse_response_with_opts(&buf, is_head, true)
+}
+
+pub fun http_get(url: &str, timeout_ms: i32) {
+    let hdrs = http_headers_new();
+    let empty = dyn_empty<u8>();
+    return http_request(HttpMethod::Get, url, &hdrs, &empty, timeout_ms)
+}
+
+pub fun http_head(url: &str, timeout_ms: i32) {
+    let hdrs = http_headers_new();
+    let empty = dyn_empty<u8>();
+    return http_request(HttpMethod::Head, url, &hdrs, &empty, timeout_ms)
+}
+
+pub fun http_delete(url: &str, timeout_ms: i32) {
+    let hdrs = http_headers_new();
+    let empty = dyn_empty<u8>();
+    return http_request(HttpMethod::Delete, url, &hdrs, &empty, timeout_ms)
+}
+
+pub fun http_post(url: &str, body: &DynArr<u8>, content_type: &str, timeout_ms: i32) {
+    let mut hdrs = http_headers_new();
+    if str_len(content_type) > (0 as i64) {
+        let ct = str_slice(content_type, 0 as i64, str_len(content_type));
+        let _r = http_headers_add(&mut hdrs, "Content-Type", ct);
+    }
+    return http_request(HttpMethod::Post, url, &hdrs, body, timeout_ms)
+}
+
+pub fun http_put(url: &str, body: &DynArr<u8>, content_type: &str, timeout_ms: i32) {
+    let mut hdrs = http_headers_new();
+    if str_len(content_type) > (0 as i64) {
+        let ct = str_slice(content_type, 0 as i64, str_len(content_type));
+        let _r = http_headers_add(&mut hdrs, "Content-Type", ct);
+    }
+    return http_request(HttpMethod::Put, url, &hdrs, body, timeout_ms)
+}
+
+// --- HTTP/1.1 Server ---
+
+pub fun http_server_bind(addr: &SocketAddress, backlog: i32) {
+    let mut listener = TcpListener { handle: 0 as i64, state: TCP_STATE_CLOSED };
+    match tcp_bind(addr) {
+        Result::Ok(l) => { listener = l },
+        Result::Err(ne) => {
+            let er: Result<HttpServer, HttpError> = Result::Err(http_err_from_net(ne));
+            return er
+        },
+    }
+    match tcp_listen(&mut listener, backlog) {
+        Result::Ok(_) => {},
+        Result::Err(ne) => {
+            let _cl = tcp_close_listener(&mut listener);
+            let er: Result<HttpServer, HttpError> = Result::Err(http_err_from_net(ne));
+            return er
+        },
+    }
+    let ok: Result<HttpServer, HttpError> = Result::Ok(HttpServer { listener: listener });
+    return ok
+}
+
+pub fun http_server_local_address(server: &HttpServer) {
+    return match tcp_listener_local_address(&(*server).listener) {
+        Result::Ok(sa) => { let ok: Result<SocketAddress, HttpError> = Result::Ok(sa); ok },
+        Result::Err(ne) => { let er: Result<SocketAddress, HttpError> = Result::Err(http_err_from_net(ne)); er },
+    }
+}
+
+pub fun http_server_accept(server: &HttpServer) {
+    return match tcp_accept(&(*server).listener) {
+        Result::Ok(acc) => { let ok: Result<TcpAccepted, HttpError> = Result::Ok(acc); ok },
+        Result::Err(ne) => { let er: Result<TcpAccepted, HttpError> = Result::Err(http_err_from_net(ne)); er },
+    }
+}
+
+pub fun http_server_read_request(stream: &TcpStream, timeout_ms: i32) {
+    if timeout_ms > 0 {
+        let _rt = tcp_set_read_timeout(stream, timeout_ms);
+    }
+    let max_wire = HTTP_MAX_HEADER_BYTES + HTTP_MAX_BODY_BYTES + (4096 as i64);
+    let mut buf = dyn_empty<u8>();
+    while true {
+        match tcp_read(stream, 65536 as i64) {
+            Result::Ok(chunk) => {
+                let clen = dyn_len<u8>(&chunk);
+                if clen == (0 as i64) {
+                    return http_parse_request(&buf)
+                }
+                if (dyn_len<u8>(&buf) + clen) > max_wire {
+                    let er: Result<HttpRequest, HttpError> = Result::Err(http_err(HttpErrorKind::BodyTooLarge, err_overflow(), "HTTP request exceeds maximum wire limit"));
+                    return er
+                }
+                push_all_bytes(&mut buf, &chunk, 0 as i64, clen)
+                match http_parse_request(&buf) {
+                    Result::Ok(req) => {
+                        let ok: Result<HttpRequest, HttpError> = Result::Ok(req);
+                        return ok
+                    },
+                    Result::Err(e) => {
+                        let keep_reading = match e.kind {
+                            HttpErrorKind::Incomplete => true,
+                            _ => false,
+                        };
+                        if !keep_reading {
+                            let er: Result<HttpRequest, HttpError> = Result::Err(e);
+                            return er
+                        }
+                    },
+                }
+            },
+            Result::Err(ne) => {
+                let er: Result<HttpRequest, HttpError> = Result::Err(http_err_from_net(ne));
+                return er
+            },
+        }
+    }
+    return http_parse_request(&buf)
+}
+
+pub fun http_server_write_response(stream: &TcpStream, resp: &HttpResponse) {
+    let mut wire = dyn_empty<u8>();
+    match http_format_response(resp) {
+        Result::Ok(w) => { wire = w },
+        Result::Err(e) => { return err_http_bool(e) },
+    }
+    return match tcp_write_all(stream, &wire) {
+        Result::Ok(_) => ok_http_bool(),
+        Result::Err(ne) => err_http_bool(http_err_from_net(ne)),
+    }
+}
+
+pub fun http_server_close(server: &mut HttpServer) {
+    let mut srv = *server;
+    let res = tcp_close_listener(&mut srv.listener);
+    *server = srv
+    return match res {
+        Result::Ok(_) => ok_http_bool(),
+        Result::Err(ne) => err_http_bool(http_err_from_net(ne)),
+    }
+}

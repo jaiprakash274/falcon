@@ -1,0 +1,25 @@
+// core.simd: explicit fixed-width SIMD vector intrinsics lowered directly to LLVM vector IR
+// (`<4 x float>`, `<2 x double>`, `<4 x i32>`) with zero runtime dependency.
+
+extern "C" {
+    fun simd_f32x4_add(a: [f32; 4], b: [f32; 4]) -> [f32; 4]
+    fun simd_f32x4_sub(a: [f32; 4], b: [f32; 4]) -> [f32; 4]
+    fun simd_f32x4_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4]
+    fun simd_f32x4_div(a: [f32; 4], b: [f32; 4]) -> [f32; 4]
+    fun simd_f32x4_sqrt(a: [f32; 4]) -> [f32; 4]
+    fun simd_f32x4_fma(a: [f32; 4], b: [f32; 4], c: [f32; 4]) -> [f32; 4]
+
+    fun simd_f64x2_add(a: [f64; 2], b: [f64; 2]) -> [f64; 2]
+    fun simd_f64x2_sub(a: [f64; 2], b: [f64; 2]) -> [f64; 2]
+    fun simd_f64x2_mul(a: [f64; 2], b: [f64; 2]) -> [f64; 2]
+    fun simd_f64x2_div(a: [f64; 2], b: [f64; 2]) -> [f64; 2]
+    fun simd_f64x2_sqrt(a: [f64; 2]) -> [f64; 2]
+    fun simd_f64x2_fma(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> [f64; 2]
+
+    fun simd_i32x4_add(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+    fun simd_i32x4_sub(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+    fun simd_i32x4_mul(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+    fun simd_i32x4_and(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+    fun simd_i32x4_or(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+    fun simd_i32x4_xor(a: [i32; 4], b: [i32; 4]) -> [i32; 4]
+}

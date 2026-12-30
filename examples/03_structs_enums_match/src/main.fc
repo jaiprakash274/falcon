@@ -1,0 +1,68 @@
+import core.io
+
+trait Describe {
+    fun area(&self) -> i64
+}
+
+struct Rect {
+    w: i64,
+    h: i64,
+}
+
+impl Rect {
+    fun perimeter(&self) {
+        return 2 *(self.w + self.h)
+    }
+}
+
+impl Describe for Rect {
+    fun area(&self) {
+        return self.w * self.h
+    }
+}
+
+// Unit, tuple, and struct enum variants.
+enum Event {
+    Idle,
+    Code(i64),
+    Move { x: i64, y: i64 },
+}
+
+fun event_score(ev: Event) {
+    return match ev {
+        Event::Idle => 0,
+        Event::Code(c) => c,
+        Event::Move { x, y } => x + y,
+    }
+}
+
+fun bucket(n: i64) {
+    return match n {
+        0 => "zero",
+        1..=9 | 100 => "small-or-hundred",
+        _ => "other",
+    }
+}
+
+fun main() {
+    let rect = Rect { w: 6, h: 4 }
+    let mut coords =(rect.w, rect.h)
+    coords.0 = 8
+
+    let e1 = Event::Idle
+    let e2 = Event::Code(42)
+    let e3 = Event::Move { x: 3, y: 7 }
+
+    // `is` pattern predicate desugars cleanly to `match`.
+    let n: i64 = 6
+    let is_idle = e1 is Event::Idle
+    let is_code = e2 is Event::Code(_)
+    let is_move = e3 is Event::Move { x: _, y: _ }
+    let in_range = n is 1..=10
+    let in_set = n is 2 | 4 | 6
+
+    println("rect: area={rect.area()} perimeter={rect.perimeter()} mutated_tuple=({coords.0}, {coords.1})")
+    println("events: {event_score(e1)}, {event_score(e2)}, {event_score(e3)}")
+    println("buckets: {bucket(0)}, {bucket(7)}, {bucket(100)}, {bucket(25)}")
+    println("is: idle={is_idle} code={is_code} move={is_move} range={in_range} or={in_set}")
+}

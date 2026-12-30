@@ -1,0 +1,184 @@
+// core.sync: Once, cyclic Barrier, WaitGroup, and unified re-export hub for T56 sync modules.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Notes:
+// - `Once`: if the winning initializer reports failure (`once_complete(o, false)` or callback
+//   returns `false`), state resets to uninitialized and waiting callers receive
+//   `SyncErrorKind::InitializationFailed` so callers can retry safely.
+// - `Barrier`: reusable cyclic barrier (1..1024 parties) with epoch counter; closing a barrier
+//   wakes all waiting threads with `SyncErrorKind::InvalidState`.
+// - `WaitGroup`: rejects negative counter transitions (`InvalidState`) and overflow beyond
+//   `i64::MAX / 2` (`CounterOverflow`).
+import core.atomic
+import core.mutex
+import core.rwlock
+import core.condvar
+import core.channel
+import core.worker
+import core.time
+import core.result
+
+extern "C" {
+    fun rt_sync_once_create(out_handle: &mut i64) -> i32
+    fun rt_sync_once_begin(handle: i64) -> i32
+    fun rt_sync_once_complete(handle: i64, succeeded: i32) -> i32
+    fun rt_sync_once_state(handle: i64, out_state: &mut i32) -> i32
+    fun rt_sync_once_close(handle: i64) -> i32
+    fun rt_sync_barrier_create(parties: i64, out_handle: &mut i64) -> i32
+    fun rt_sync_barrier_wait(handle: i64, out_is_leader: &mut i32) -> i32
+    fun rt_sync_barrier_close(handle: i64) -> i32
+    fun rt_sync_wg_create(out_handle: &mut i64) -> i32
+    fun rt_sync_wg_add(handle: i64, delta: i64) -> i32
+    fun rt_sync_wg_wait(handle: i64, timeout_ms: i64) -> i32
+    fun rt_sync_wg_count(handle: i64, out_count: &mut i64) -> i32
+    fun rt_sync_wg_close(handle: i64) -> i32
+}
+
+// --- Once ---
+
+pub struct Once { handle: i64 }
+
+pub fun once_new() {
+    let mut h: i64 = 0;
+    let rc = rt_sync_once_create(&mut h);
+    if rc != 0 { let er: Result<Once, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<Once, SyncError> = Result::Ok(Once { handle: h });
+    return ok
+}
+
+pub fun once_from_handle(h: i64) { return Once { handle: h } }
+
+// Returns `Ok(true)` if caller won init and must call `once_complete`, `Ok(false)` if already done.
+pub fun once_begin(o: &Once) {
+    let rc = rt_sync_once_begin((*o).handle);
+    if rc < 0 { let er: Result<bool, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<bool, SyncError> = Result::Ok(rc == 1);
+    return ok
+}
+
+pub fun once_complete(o: &Once, succeeded: bool) {
+    let rc = rt_sync_once_complete((*o).handle, if succeeded { 1 } else { 0 });
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun sync_once(o: &Once, init: fun() -> bool) {
+    let mut should_run = false;
+    match once_begin(o) {
+        Result::Ok(run_it) => { should_run = run_it },
+        Result::Err(e) => { return err_sync_bool(e) },
+    }
+    if !should_run { return ok_sync_bool() }
+    let ok = init();
+    return once_complete(o, ok)
+}
+
+pub fun once_is_done(o: &Once) {
+    let mut st: i32 = 0;
+    let rc = rt_sync_once_state((*o).handle, &mut st);
+    if rc != 0 { let er: Result<bool, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<bool, SyncError> = Result::Ok(st == 2);
+    return ok
+}
+
+pub fun once_close(o: &mut Once) {
+    let h = (*o).handle;
+    (*o).handle = 0 as i64
+    let rc = rt_sync_once_close(h);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+// --- Barrier ---
+
+pub struct Barrier { handle: i64 }
+
+pub struct BarrierWaitResult {
+    is_leader: bool,
+}
+
+pub fun barrier_new(parties: i64) {
+    let mut h: i64 = 0;
+    let rc = rt_sync_barrier_create(parties, &mut h);
+    if rc != 0 { let er: Result<Barrier, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<Barrier, SyncError> = Result::Ok(Barrier { handle: h });
+    return ok
+}
+
+pub fun barrier_from_handle(h: i64) { return Barrier { handle: h } }
+
+pub fun sync_barrier(b: &Barrier) {
+    let mut leader: i32 = 0;
+    let rc = rt_sync_barrier_wait((*b).handle, &mut leader);
+    if rc != 0 {
+        let er: Result<BarrierWaitResult, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<BarrierWaitResult, SyncError> = Result::Ok(BarrierWaitResult { is_leader: leader == 1 });
+    return ok
+}
+
+pub fun barrier_close(b: &mut Barrier) {
+    let h = (*b).handle;
+    (*b).handle = 0 as i64
+    let rc = rt_sync_barrier_close(h);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+// --- WaitGroup ---
+
+pub struct WaitGroup { handle: i64 }
+
+pub fun wait_group_new() {
+    let mut h: i64 = 0;
+    let rc = rt_sync_wg_create(&mut h);
+    if rc != 0 { let er: Result<WaitGroup, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<WaitGroup, SyncError> = Result::Ok(WaitGroup { handle: h });
+    return ok
+}
+
+pub fun wait_group_from_handle(h: i64) { return WaitGroup { handle: h } }
+
+pub fun wait_group_add(wg: &WaitGroup, delta: i64) {
+    let rc = rt_sync_wg_add((*wg).handle, delta);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun wait_group_done(wg: &WaitGroup) {
+    return wait_group_add(wg, -1 as i64)
+}
+
+pub fun wait_group_wait(wg: &WaitGroup) {
+    let rc = rt_sync_wg_wait((*wg).handle, -1 as i64);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun sync_wait_group(wg: &WaitGroup) {
+    return wait_group_wait(wg)
+}
+
+pub fun wait_group_wait_timeout(wg: &WaitGroup, timeout_ms: i64) {
+    if timeout_ms < (0 as i64) { return err_sync_bool(sync_err_from_rt(-11)) }
+    let rc = rt_sync_wg_wait((*wg).handle, timeout_ms);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun wait_group_count(wg: &WaitGroup) {
+    let mut cnt: i64 = 0;
+    let rc = rt_sync_wg_count((*wg).handle, &mut cnt);
+    if rc != 0 { let er: Result<i64, SyncError> = Result::Err(sync_err_from_rt(rc)); return er }
+    let ok: Result<i64, SyncError> = Result::Ok(cnt);
+    return ok
+}
+
+pub fun wait_group_close(wg: &mut WaitGroup) {
+    let h = (*wg).handle;
+    (*wg).handle = 0 as i64
+    let rc = rt_sync_wg_close(h);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}

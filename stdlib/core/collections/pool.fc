@@ -1,0 +1,235 @@
+// core.pool: generational flat Pool<T> + typed 8-byte Handle for cyclic and
+// random-delete graphs over pointer-stable data-stack arrays.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Encoding:
+// - `Handle { index, gen }`: `gen == 0` is the null/invalid sentinel.
+// - Valid slots start at `gen = 1`. Removing a slot marks it dead, increments `gen`
+//   (preventing stale-handle use-after-free), and pushes its index onto `free_list`
+//   for O(1) reuse. If a slot's generation reaches `u32::MAX`, the slot is permanently
+//   retired instead of wrapping to prevent ABA aliasing.
+
+import core.array
+import core.option
+
+pub struct Handle {
+    index: u32,
+    gen: u32,
+}
+
+pub fun handle_none() {
+    return Handle {
+        index: 0 as u32,
+        gen: 0 as u32,
+    }
+}
+
+pub fun handle_is_none(h: Handle) {
+    return h.gen == (0 as u32)
+}
+
+pub fun handle_is_some(h: Handle) {
+    return h.gen != (0 as u32)
+}
+
+pub fun handle_index(h: Handle) {
+    return h.index as i64
+}
+
+pub fun handle_gen(h: Handle) {
+    return h.gen as i64
+}
+
+pub fun handle_eq(a: Handle, b: Handle) {
+    return a.index == b.index && a.gen == b.gen
+}
+
+pub fun handle_pack(h: Handle) {
+    return ((h.gen as u64) << (32 as u64)) | (h.index as u64)
+}
+
+pub fun handle_unpack(raw: u64) {
+    let idx: u32 = (raw & (4294967295 as u64)) as u32
+    let g: u32 = (raw >> (32 as u64)) as u32
+    return Handle { index: idx, gen: g }
+}
+
+// Flat contiguous generational pool over chunked data-stack arrays.
+// Supports arbitrary cyclic graphs, DOM trees, and random-order O(1) deletion.
+pub struct Pool<T> {
+    items: DynArr<T>,
+    gens: DynArr<u32>,
+    alive: DynArr<bool>,
+    free_list: DynArr<u32>,
+    len: i64,
+}
+
+pub fun pool_new<T>() {
+    return Pool<T> {
+        items: dyn_empty<T>(),
+        gens: dyn_empty<u32>(),
+        alive: dyn_empty<bool>(),
+        free_list: dyn_empty<u32>(),
+        len: 0 as i64,
+    }
+}
+
+pub fun pool_len<T>(p: &Pool<T>) {
+    return (*p).len
+}
+
+pub fun pool_slot_count<T>(p: &Pool<T>) {
+    return dyn_len<T>(&(*p).items)
+}
+
+pub fun pool_free_count<T>(p: &Pool<T>) {
+    return dyn_len<u32>(&(*p).free_list)
+}
+
+pub fun pool_is_empty<T>(p: &Pool<T>) {
+    return (*p).len == (0 as i64)
+}
+
+pub fun pool_is_valid<T>(p: &Pool<T>, h: Handle) {
+    if h.gen == (0 as u32) {
+        return false
+    }
+    let idx = h.index as i64
+    let slots = dyn_len<u32>(&(*p).gens)
+    if idx < (0 as i64) || idx >= slots {
+        return false
+    }
+    if !dyn_get<bool>(&(*p).alive, idx) {
+        return false
+    }
+    return dyn_get<u32>(&(*p).gens, idx) == h.gen
+}
+
+// Inserts `val` into the pool (O(1), reusing a freed slot when available), writes
+// the new generational handle to `out_handle`, and returns the updated pool.
+// If the u32 index space is exhausted, writes `handle_none()` and leaves `p` unchanged.
+pub fun pool_insert<T>(p: Pool<T>, val: T, out_handle: &mut Handle) {
+    let mut items = p.items
+    let mut gens = p.gens
+    let mut alive = p.alive
+    let mut free_list = p.free_list
+    let fcount = dyn_len<u32>(&free_list)
+    if fcount > (0 as i64) {
+        let mut reuse_idx: u32 = 0 as u32
+        free_list = dyn_pop<u32>(free_list, &mut reuse_idx)
+        let idx = reuse_idx as i64
+        let g = dyn_get<u32>(&gens, idx)
+        items = dyn_set<T>(items, idx, val)
+        alive = dyn_set<bool>(alive, idx, true)
+        *out_handle = Handle { index: reuse_idx, gen: g }
+        return Pool<T> {
+            items: items,
+            gens: gens,
+            alive: alive,
+            free_list: free_list,
+            len: p.len + (1 as i64),
+        }
+    }
+    let slot = dyn_len<T>(&items)
+    let max_idx: i64 = 4294967294
+    if slot > max_idx {
+        *out_handle = handle_none()
+        return Pool<T> {
+            items: items,
+            gens: gens,
+            alive: alive,
+            free_list: free_list,
+            len: p.len,
+        }
+    }
+    let g: u32 = 1 as u32
+    items = dyn_push<T>(items, val)
+    gens = dyn_push<u32>(gens, g)
+    alive = dyn_push<bool>(alive, true)
+    *out_handle = Handle { index: slot as u32, gen: g }
+    return Pool<T> {
+        items: items,
+        gens: gens,
+        alive: alive,
+        free_list: free_list,
+        len: p.len + (1 as i64),
+    }
+}
+
+pub fun pool_get<T>(p: &Pool<T>, h: Handle) {
+    if !pool_is_valid<T>(p, h) {
+        return Option::None
+    }
+    return Option::Some(dyn_get<T>(&(*p).items, h.index as i64))
+}
+
+pub fun pool_get_or<T>(p: &Pool<T>, h: Handle, fallback: T) {
+    if !pool_is_valid<T>(p, h) {
+        return fallback
+    }
+    return dyn_get<T>(&(*p).items, h.index as i64)
+}
+
+pub fun pool_set<T>(p: Pool<T>, h: Handle, val: T) {
+    if !pool_is_valid<T>(&p, h) {
+        return p
+    }
+    return Pool<T> {
+        items: dyn_set<T>(p.items, h.index as i64, val),
+        gens: p.gens,
+        alive: p.alive,
+        free_list: p.free_list,
+        len: p.len,
+    }
+}
+
+// Removes `h` in O(1), invalidating stale handles by bumping the slot generation.
+// If `h` is stale/invalid, writes nothing to `out_removed` (`out_ok = false`) and returns `p`.
+pub fun pool_remove<T>(p: Pool<T>, h: Handle, out_removed: &mut T, out_ok: &mut bool) {
+    if !pool_is_valid<T>(&p, h) {
+        *out_ok = false
+        return p
+    }
+    let idx = h.index as i64
+    let mut gens = p.gens
+    let mut alive = p.alive
+    let mut free_list = p.free_list
+    *out_removed = dyn_get<T>(&p.items, idx)
+    *out_ok = true
+    alive = dyn_set<bool>(alive, idx, false)
+    let u32_max: u32 = 4294967295 as u32
+    let cur_gen = dyn_get<u32>(&gens, idx)
+    if cur_gen < u32_max {
+        gens = dyn_set<u32>(gens, idx, cur_gen + (1 as u32))
+        free_list = dyn_push<u32>(free_list, h.index)
+    } else {
+        // Generation exhausted: retire slot permanently to guarantee zero ABA aliasing.
+        gens = dyn_set<u32>(gens, idx, 0 as u32)
+    }
+    return Pool<T> {
+        items: p.items,
+        gens: gens,
+        alive: alive,
+        free_list: free_list,
+        len: p.len - (1 as i64),
+    }
+}
+
+// Returns the next live handle at or after `start_slot`, or `handle_none()` when done.
+pub fun pool_next_live<T>(p: &Pool<T>, start_slot: i64) {
+    let slots = dyn_len<u32>(&(*p).gens)
+    let mut idx = start_slot
+    if idx < (0 as i64) {
+        idx = 0 as i64
+    }
+    while idx < slots {
+        if dyn_get<bool>(&(*p).alive, idx) {
+            let g = dyn_get<u32>(&(*p).gens, idx)
+            if g != (0 as u32) {
+                return Handle { index: idx as u32, gen: g }
+            }
+        }
+        idx = idx + (1 as i64)
+    }
+    return handle_none()
+}

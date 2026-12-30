@@ -1,0 +1,19 @@
+// core.ptr: volatile MMIO reads/writes and raw byte pointer arithmetic.
+// Lowered directly to LLVM IR (`load volatile`, `store volatile`, `getelementptr i8`)
+// with zero runtime or heap dependency (freestanding-safe).
+
+extern "C" {
+    fun volatile_read_u8(ptr: *u8) -> u8
+    fun volatile_write_u8(ptr: *u8, val: u8)
+    fun volatile_read_u16(ptr: *u16) -> u16
+    fun volatile_write_u16(ptr: *u16, val: u16)
+    fun volatile_read_u32(ptr: *u32) -> u32
+    fun volatile_write_u32(ptr: *u32, val: u32)
+    fun volatile_read_u64(ptr: *u64) -> u64
+    fun volatile_write_u64(ptr: *u64, val: u64)
+    fun volatile_read_i32(ptr: *i32) -> i32
+    fun volatile_write_i32(ptr: *i32, val: i32)
+    fun volatile_read_i64(ptr: *i64) -> i64
+    fun volatile_write_i64(ptr: *i64, val: i64)
+    fun ptr_add_bytes(ptr: *u8, offset: usize) -> *u8
+}

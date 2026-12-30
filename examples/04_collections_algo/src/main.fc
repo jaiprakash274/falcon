@@ -1,0 +1,61 @@
+import core.io
+import core.collections
+import core.algo
+import core.pool
+import core.result
+import core.string
+import core.hash
+
+fun main() {
+    // 1. Contiguous SIMD-friendly dynamic array (`FlatArr<T>`) + sorting + binary search.
+    let mut nums = flat_with_capacity<i64>(8)
+    nums.push(42)
+    nums.push(7)
+    nums.push(19)
+    nums.push(3)
+    nums.push(25)
+    nums.push(11)
+
+    nums = flat_sort_unstable<i64>(nums)
+    let first = nums.get(0)
+    let last = nums.get(nums.len() - 1)
+    let idx_19 = match flat_binary_search<i64>(&nums, 19) {
+        Result::Ok(idx) => idx,
+        Result::Err(_) => -1,
+    }
+
+    // 2. Open-addressing hash map and set on compiler-managed data stack.
+    let mut scores = map_i64_new()
+    scores = map_i64_insert(scores, 1, 95)
+    scores = map_i64_insert(scores, 2, 88)
+    let s1 = map_i64_get(&scores, 1, -1)
+
+    let mut seen = set_i64_new()
+    seen = set_i64_insert(seen, 19)
+    let has_19 = set_i64_contains(&seen, 19)
+
+    // 3. Generational flat arena (`Pool<T>`) with 8-byte typed handles (zero GC).
+    let mut pool = pool_new<i64>()
+    let mut h1 = handle_none()
+    let mut h2 = handle_none()
+    pool = pool_insert<i64>(pool, 100, &mut h1)
+    pool = pool_insert<i64>(pool, 200, &mut h2)
+    let v1 = pool_get_or<i64>(&pool, h1, -1)
+    let mut removed: i64 = 0
+    let mut ok = false
+    pool = pool_remove<i64>(pool, h2, &mut removed, &mut ok)
+    let h2_valid = pool_is_valid<i64>(&pool, h2)
+
+    // 4. `StringBuilder` + stable FNV-1a 64-bit hashing.
+    let mut sb = sb_with_capacity(32)
+    sb_push_str(&mut sb, "falcon")
+    sb_push_str(&mut sb, "-")
+    sb_push_str(&mut sb, "sdk")
+    let built = sb_build(&sb)
+    let digest = hash_str(&built)
+
+    println("sorted: min={first} max={last} idx_of_19={idx_19}")
+    println("map[1]={s1} set_has_19={has_19}")
+    println("pool: h1={v1} removed={removed} ok={ok} h2_valid={h2_valid} live={pool_len<i64>(&pool)}")
+    println("text: built={built} fnv1a=0x{digest:x} stack_used={rt_stack_used()}B")
+}

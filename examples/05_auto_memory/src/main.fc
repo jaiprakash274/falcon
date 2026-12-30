@@ -1,0 +1,52 @@
+import core.io
+import core.string
+import core.collections
+import core.algo
+
+// Returns a newly built string on the data stack; the caller's automatic
+// escape-safe checkpoint reclaims it with zero GC, zero RC, and zero `malloc`.
+fun build_label() {
+    return str_concat("falcon_auto_region_", "zero_gc_zero_rc_zero_heap")
+}
+
+fun measure_once() {
+    let label = build_label()
+    return str_len(label)
+}
+
+fun main() {
+    let start_used = rt_stack_used()
+
+    // 1. Helper calls returning stack-backed strings reclaim automatically.
+    let mut total_len: i64 = 0
+    for _ in 0..1000 {
+        total_len += measure_once()
+    }
+    let after_helpers = rt_stack_used()
+
+    // 2. Temporary dynamic arrays inside loops rewind every iteration.
+    let mut min_sum: i64 = 0
+    for r in 0..200 {
+        let mut buf = flat_with_capacity<i64>(256)
+        for j in 0..256 {
+            buf.push((j * 37 + r) & 511)
+        }
+        buf = flat_sort_unstable<i64>(buf)
+        min_sum += buf.get(0)
+    }
+    let after_arrays = rt_stack_used()
+
+    // 3. Mixed loop: temporary string reclaimed while outer `lengths` grows in place.
+    let mut lengths = flat_with_capacity<i64>(4)
+    for _ in 0..500 {
+        let s = build_label()
+        let n = str_len(s)
+        lengths.push(n)
+    }
+    let after_mixed = rt_stack_used()
+    let heap_allocs = rt_heap_alloc_count()
+
+    println("start={start_used}B after_helpers={after_helpers}B after_arrays={after_arrays}B")
+    println("after_mixed={after_mixed}B outer_len={lengths.len()} heap_allocs={heap_allocs}")
+    println("total_len={total_len} min_sum={min_sum}")
+}

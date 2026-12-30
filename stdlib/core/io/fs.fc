@@ -1,0 +1,49 @@
+// core.fs: platform-isolated native file handles and directory operations.
+// Bounded static handle table (32 handles), zero general-purpose heap allocation.
+// Mode values: 0 = read, 1 = write/create/truncate, 2 = append.
+
+extern "C" {
+    fun fs_last_error() -> i32
+    fun fs_open(path: &str, mode: i32) -> i32
+    fun fs_read(handle: i32, max_bytes: i64) -> str
+    fun fs_write(handle: i32, data: &str) -> i64
+    fun fs_close(handle: i32) -> i32
+    fun fs_exists(path: &str) -> bool
+    fun fs_is_file(path: &str) -> bool
+    fun fs_is_dir(path: &str) -> bool
+    fun fs_file_size(path: &str) -> i64
+    fun fs_remove_file(path: &str) -> i32
+    fun fs_create_dir(path: &str) -> i32
+    fun fs_remove_dir(path: &str) -> i32
+    fun fs_rename(src: &str, dst: &str) -> i32
+    fun fs_copy(src: &str, dst: &str) -> i64
+    fun fs_create_dir_all(path: &str) -> i32
+    fun fs_remove_dir_all(path: &str) -> i32
+    fun fs_seek(handle: i32, offset: i64, whence: i32) -> i64
+    fun fs_flush(handle: i32) -> i32
+    fun fs_read_dir(path: &str) -> str
+}
+
+pub fun fs_mode_read() {
+    return 0
+}
+
+pub fun fs_mode_write() {
+    return 1
+}
+
+pub fun fs_mode_append() {
+    return 2
+}
+
+pub fun fs_seek_start() {
+    return 0
+}
+
+pub fun fs_seek_current() {
+    return 1
+}
+
+pub fun fs_seek_end() {
+    return 2
+}

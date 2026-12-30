@@ -1,0 +1,255 @@
+// core.buffer: bounded mutable byte buffer backed by Falcon's compiler-managed data stack.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+// Invariant: 0 <= position <= length == dyn_len(&data) <= capacity <= BUFFER_MAX_CAPACITY
+import core.array
+import core.bytes
+import core.string
+import core.result
+import core.error
+
+pub const BUFFER_MAX_CAPACITY: i64 = 16777216 // 16 MiB
+
+pub enum BufferErrorKind {
+    InvalidCapacity,
+    BufferOverflow,
+    InsufficientData,
+    InvalidPosition,
+    LengthOverflow,
+}
+
+pub struct BufferError {
+    kind: BufferErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun buf_err_invalid_cap() { return BufferError { kind: BufferErrorKind::InvalidCapacity, code: err_invalid(), message: "buffer capacity is negative or exceeds BUFFER_MAX_CAPACITY" } }
+pub fun buf_err_overflow() { return BufferError { kind: BufferErrorKind::BufferOverflow, code: err_full(), message: "write exceeds bounded buffer capacity" } }
+pub fun buf_err_insufficient() { return BufferError { kind: BufferErrorKind::InsufficientData, code: err_empty(), message: "insufficient data remaining in buffer" } }
+pub fun buf_err_invalid_pos() { return BufferError { kind: BufferErrorKind::InvalidPosition, code: err_bounds(), message: "buffer position or length out of bounds" } }
+pub fun buf_err_len_overflow() { return BufferError { kind: BufferErrorKind::LengthOverflow, code: err_overflow(), message: "buffer length calculation overflow" } }
+
+fun ok_buf_bool() { let r: Result<bool, BufferError> = Result::Ok(true); return r }
+fun err_buf_bool(e: BufferError) { let r: Result<bool, BufferError> = Result::Err(e); return r }
+fun has_space(pos: i64, limit: i64, n: i64) { return n >= 0 && pos >= 0 && pos <= limit && (limit - pos) >= n }
+
+pub struct ByteBuffer {
+    data: DynArr<u8>,
+    position: i64,
+    length: i64,
+    capacity: i64,
+}
+
+// --- Construction & Inspection ---
+
+pub fun buffer_new(capacity: i64) {
+    if capacity < 0 || capacity > BUFFER_MAX_CAPACITY {
+        let e: Result<ByteBuffer, BufferError> = Result::Err(buf_err_invalid_cap()); return e
+    }
+    let ok: Result<ByteBuffer, BufferError> = Result::Ok(ByteBuffer { data: dyn_empty<u8>(), position: 0, length: 0, capacity: capacity }); return ok
+}
+
+pub fun buffer_from_bytes(data: DynArr<u8>) {
+    let n = dyn_len<u8>(&data)
+    if n > BUFFER_MAX_CAPACITY {
+        let e: Result<ByteBuffer, BufferError> = Result::Err(buf_err_invalid_cap()); return e
+    }
+    let ok: Result<ByteBuffer, BufferError> = Result::Ok(ByteBuffer { data: data, position: 0, length: n, capacity: n }); return ok
+}
+
+pub fun buffer_clear(buffer: &mut ByteBuffer) {
+    *buffer = ByteBuffer { data: dyn_empty<u8>(), position: 0, length: 0, capacity: (*buffer).capacity }
+}
+
+pub fun buffer_reset_position(buffer: &mut ByteBuffer) { (*buffer).position = 0 }
+pub fun buffer_remaining(buffer: &ByteBuffer) { return if (*buffer).length > (*buffer).position { (*buffer).length - (*buffer).position } else { 0 as i64 } }
+pub fun buffer_capacity(buffer: &ByteBuffer) { return (*buffer).capacity }
+pub fun buffer_length(buffer: &ByteBuffer) { return (*buffer).length }
+pub fun buffer_position(buffer: &ByteBuffer) { return (*buffer).position }
+
+// --- Shared Little-Endian Helpers ---
+
+fun write_uint_le(buffer: &mut ByteBuffer, value: u64, width: i64) {
+    let mut b = *buffer
+    if !has_space(b.position, b.capacity, width) { return err_buf_bool(buf_err_overflow()) }
+    let mut i: i64 = 0
+    while i < width {
+        let byte_v = ((value >> ((i * 8) as u64)) & (255 as u64)) as u8
+        if b.position < b.length { b.data = dyn_set<u8>(b.data, b.position, byte_v) } else { b.data = dyn_push<u8>(b.data, byte_v); b.length += 1 }
+        b.position += 1
+        i += 1
+    }
+    *buffer = b
+    return ok_buf_bool()
+}
+
+fun read_uint_le_buf(buffer: &mut ByteBuffer, width: i64) {
+    let mut b = *buffer
+    if !has_space(b.position, b.length, width) {
+        let e: Result<u64, BufferError> = Result::Err(buf_err_insufficient()); return e
+    }
+    let mut val: u64 = 0
+    let mut i: i64 = 0
+    while i < width {
+        val = val | ((dyn_get<u8>(&b.data, b.position + i) as u64) << ((i * 8) as u64))
+        i += 1
+    }
+    b.position += width
+    *buffer = b
+    let ok: Result<u64, BufferError> = Result::Ok(val); return ok
+}
+
+// --- Write Operations ---
+
+pub fun buffer_write_u8(buffer: &mut ByteBuffer, value: u8) { return write_uint_le(buffer, value as u64, 1) }
+pub fun buffer_write_u16_le(buffer: &mut ByteBuffer, value: u16) { return write_uint_le(buffer, value as u64, 2) }
+pub fun buffer_write_u32_le(buffer: &mut ByteBuffer, value: u32) { return write_uint_le(buffer, value as u64, 4) }
+pub fun buffer_write_u64_le(buffer: &mut ByteBuffer, value: u64) { return write_uint_le(buffer, value, 8) }
+pub fun buffer_write_i16_le(buffer: &mut ByteBuffer, value: i16) { return write_uint_le(buffer, value as u64, 2) }
+pub fun buffer_write_i32_le(buffer: &mut ByteBuffer, value: i32) { return write_uint_le(buffer, value as u64, 4) }
+pub fun buffer_write_i64_le(buffer: &mut ByteBuffer, value: i64) { return write_uint_le(buffer, value as u64, 8) }
+
+pub fun buffer_write_bytes(buffer: &mut ByteBuffer, src: &DynArr<u8>) {
+    let mut b = *buffer
+    let n = dyn_len<u8>(src)
+    if !has_space(b.position, b.capacity, n) { return err_buf_bool(buf_err_overflow()) }
+    if n > 0 {
+        if dyn_copy_range<u8>(&mut b.data, b.position, src, 0, n) != 0 { return err_buf_bool(buf_err_overflow()) }
+        b.position += n
+        if b.position > b.length { b.length = b.position }
+    }
+    *buffer = b
+    return ok_buf_bool()
+}
+
+pub fun buffer_write_str(buffer: &mut ByteBuffer, s: &str) {
+    let mut b = *buffer
+    let n = str_len(s)
+    if !has_space(b.position, b.capacity, n) { return err_buf_bool(buf_err_overflow()) }
+    if n > 0 {
+        if rt_bytes_write_str(&mut b.data, b.position, s) != 0 { return err_buf_bool(buf_err_overflow()) }
+        b.position += n
+        if b.position > b.length { b.length = b.position }
+    }
+    *buffer = b
+    return ok_buf_bool()
+}
+
+// --- Read Operations ---
+
+pub fun buffer_read_u8(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 1) {
+        Result::Ok(v) => { let ok: Result<u8, BufferError> = Result::Ok(v as u8); ok },
+        Result::Err(e) => { let er: Result<u8, BufferError> = Result::Err(e); er },
+    }
+}
+
+pub fun buffer_read_u16_le(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 2) {
+        Result::Ok(v) => { let ok: Result<u16, BufferError> = Result::Ok(v as u16); ok },
+        Result::Err(e) => { let er: Result<u16, BufferError> = Result::Err(e); er },
+    }
+}
+
+pub fun buffer_read_u32_le(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 4) {
+        Result::Ok(v) => { let ok: Result<u32, BufferError> = Result::Ok(v as u32); ok },
+        Result::Err(e) => { let er: Result<u32, BufferError> = Result::Err(e); er },
+    }
+}
+
+pub fun buffer_read_u64_le(buffer: &mut ByteBuffer) { return read_uint_le_buf(buffer, 8) }
+
+pub fun buffer_read_i16_le(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 2) {
+        Result::Ok(v) => { let ok: Result<i16, BufferError> = Result::Ok(v as i16); ok },
+        Result::Err(e) => { let er: Result<i16, BufferError> = Result::Err(e); er },
+    }
+}
+
+pub fun buffer_read_i32_le(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 4) {
+        Result::Ok(v) => { let ok: Result<i32, BufferError> = Result::Ok(v as i32); ok },
+        Result::Err(e) => { let er: Result<i32, BufferError> = Result::Err(e); er },
+    }
+}
+
+pub fun buffer_read_i64_le(buffer: &mut ByteBuffer) {
+    return match read_uint_le_buf(buffer, 8) {
+        Result::Ok(v) => { let ok: Result<i64, BufferError> = Result::Ok(v as i64); ok },
+        Result::Err(e) => { let er: Result<i64, BufferError> = Result::Err(e); er },
+    }
+}
+
+// --- Peeking, Slicing, Seeking, Skipping, Truncation ---
+
+pub fun buffer_peek_u8(buffer: &ByteBuffer) {
+    if !has_space((*buffer).position, (*buffer).length, 1) {
+        let e: Result<u8, BufferError> = Result::Err(buf_err_insufficient()); return e
+    }
+    let ok: Result<u8, BufferError> = Result::Ok(dyn_get<u8>(&(*buffer).data, (*buffer).position)); return ok
+}
+
+pub fun buffer_peek_bytes(buffer: &ByteBuffer, count: i64) {
+    if count < 0 { let e: Result<DynArr<u8>, BufferError> = Result::Err(buf_err_invalid_pos()); return e }
+    if !has_space((*buffer).position, (*buffer).length, count) {
+        let e: Result<DynArr<u8>, BufferError> = Result::Err(buf_err_insufficient()); return e
+    }
+    let mut out = dyn_empty<u8>()
+    if count > 0 { let _rc = dyn_copy_range<u8>(&mut out, 0, &(*buffer).data, (*buffer).position, count) }
+    let ok: Result<DynArr<u8>, BufferError> = Result::Ok(out); return ok
+}
+
+pub fun buffer_read_bytes(buffer: &mut ByteBuffer, count: i64) {
+    let mut b = *buffer
+    return match buffer_peek_bytes(buffer, count) {
+        Result::Ok(out) => {
+            b.position += count
+            *buffer = b
+            let ok: Result<DynArr<u8>, BufferError> = Result::Ok(out); ok
+        },
+        Result::Err(e) => { let er: Result<DynArr<u8>, BufferError> = Result::Err(e); er },
+    }
+}
+
+// Reads `count` bytes and validates strict RFC 3629 UTF-8 (preserves embedded `\0`).
+pub fun buffer_read_str(buffer: &mut ByteBuffer, count: i64) {
+    let mut b = *buffer
+    if count < 0 { let e: Result<str, ByteError> = Result::Err(byte_err_bounds("negative string byte length")); return e }
+    if !has_space(b.position, b.length, count) {
+        let e: Result<str, ByteError> = Result::Err(byte_err_bounds("insufficient bytes for string read")); return e
+    }
+    let pos = b.position
+    return match bytes_to_utf8_str(&b.data, pos, count) {
+        Result::Ok(s) => { b.position = pos + count; *buffer = b; let ok: Result<str, ByteError> = Result::Ok(s); ok },
+        Result::Err(err) => { let er: Result<str, ByteError> = Result::Err(err); er },
+    }
+}
+
+pub fun buffer_skip(buffer: &mut ByteBuffer, count: i64) {
+    if count < 0 { return err_buf_bool(buf_err_invalid_pos()) }
+    if !has_space((*buffer).position, (*buffer).length, count) { return err_buf_bool(buf_err_insufficient()) }
+    (*buffer).position += count
+    return ok_buf_bool()
+}
+
+pub fun buffer_seek(buffer: &mut ByteBuffer, position: i64) {
+    if position < 0 || position > (*buffer).length { return err_buf_bool(buf_err_invalid_pos()) }
+    (*buffer).position = position
+    return ok_buf_bool()
+}
+
+pub fun buffer_truncate(buffer: &mut ByteBuffer, new_len: i64) {
+    let mut b = *buffer
+    if new_len < 0 || new_len > b.length { return err_buf_bool(buf_err_invalid_pos()) }
+    if new_len == 0 {
+        *buffer = ByteBuffer { data: dyn_empty<u8>(), position: 0, length: 0, capacity: b.capacity }
+        return ok_buf_bool()
+    }
+    let mut dummy: u8 = 0
+    while dyn_len<u8>(&b.data) > new_len { b.data = dyn_pop<u8>(b.data, &mut dummy) }
+    b.length = new_len
+    if b.position > new_len { b.position = new_len }
+    *buffer = b
+    return ok_buf_bool()
+}

@@ -1,0 +1,343 @@
+// core.string: inline UTF-8 string operations and StringBuilder over data stack (no malloc).
+import core.result
+import core.array
+import core.bytes
+
+extern "C" {
+    fun str_len(s: &str) -> i64
+    fun str_is_empty(s: &str) -> bool
+    fun str_eq(a: &str, b: &str) -> bool
+    fun str_byte_at(s: &str, idx: i64) -> i32
+    fun str_is_valid_utf8(s: &str) -> bool
+    fun str_concat(a: &str, b: &str) -> str
+    fun str_slice(s: &str, start: i64, end: i64) -> str
+    fun str_find(s: &str, needle: &str) -> i64
+    fun str_contains(s: &str, needle: &str) -> bool
+    fun str_starts_with(s: &str, prefix: &str) -> bool
+    fun str_ends_with(s: &str, suffix: &str) -> bool
+    fun str_trim(s: &str) -> str
+    fun str_trim_start(s: &str) -> str
+    fun str_trim_end(s: &str) -> str
+    fun str_replace(s: &str, from: &str, to: &str) -> str
+    fun str_from_byte(b: i32) -> str
+}
+
+pub fun str_count_byte(s: &str, target: i32) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut count: i64 = 0
+    while i < n {
+        if str_byte_at(s, i) == target {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+// Repeats valid UTF-8 string `s` `count` times on the data stack using O(log n) doubling.
+pub fun str_repeat(s: &str, count: i64) {
+    if count <= 0 || str_is_empty(s) {
+        return ""
+    }
+    let mut acc: str = ""
+    let mut chunk: str = str_slice(s, 0, str_len(s))
+    let mut rem: i64 = count
+    while rem > 0 {
+        if (rem & 1) == 1 {
+            acc = str_concat(&acc, &chunk)
+        }
+        rem = rem >> 1
+        if rem > 0 {
+            chunk = str_concat(&chunk, &chunk)
+        }
+    }
+    return acc
+}
+
+// Parses a signed base-10 i64 (trims ASCII whitespace; rejects empty, junk, or overflow).
+// Uses negative accumulation so I64_MIN (-9223372036854775808) parses without overflow.
+pub fun str_parse_i64(s: &str) {
+    let trimmed = str_trim(s)
+    let n = str_len(&trimmed)
+    if n == 0 {
+        return Result::Err("empty integer string")
+    }
+    let mut idx: i64 = 0
+    let mut neg = false
+    let first = str_byte_at(&trimmed, 0)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Result::Err("missing integer digits")
+    }
+    let min_val: i64 = (-9223372036854775807) - 1
+    let min_div10: i64 = min_val / 10
+    let mut acc: i64 = 0
+    while idx < n {
+        let b = str_byte_at(&trimmed, idx)
+        if b < 48 || b > 57 {
+            return Result::Err("invalid digit in integer")
+        }
+        let d: i64 = (b - 48) as i64
+        if acc < min_div10 {
+            return Result::Err("integer overflow")
+        }
+        let next10 = acc * 10
+        if next10 < min_val + d {
+            return Result::Err("integer overflow")
+        }
+        acc = next10 - d
+        idx += 1
+    }
+    if neg {
+        return Result::Ok(acc)
+    }
+    if acc == min_val {
+        return Result::Err("integer overflow")
+    }
+    return Result::Ok(0 - acc)
+}
+
+// Parses a signed base-10 i32 with full range checking [-2147483648, 2147483647].
+pub fun str_parse_i32(s: &str) {
+    return match str_parse_i64(s) {
+        Result::Ok(v) => {
+            if v < -2147483648 || v > 2147483647 {
+                Result::Err("i32 overflow")
+            } else {
+                Result::Ok(v as i32)
+            }
+        },
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+// Parses a decimal f64 with optional sign, fractional part, and e/E exponent.
+pub fun str_parse_f64(s: &str) {
+    let trimmed = str_trim(s)
+    let n = str_len(&trimmed)
+    if n == 0 {
+        return Result::Err("empty float string")
+    }
+    let mut idx: i64 = 0
+    let mut neg = false
+    let first = str_byte_at(&trimmed, 0)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    let mut saw_digit = false
+    let mut val: f64 = 0.0
+    while idx < n {
+        let b = str_byte_at(&trimmed, idx)
+        if b < 48 || b > 57 {
+            break
+        }
+        saw_digit = true
+        val = val * 10.0 + ((b - 48) as f64)
+        idx += 1
+    }
+    if idx < n {
+        if str_byte_at(&trimmed, idx) == 46 {
+            idx += 1
+            let mut scale: f64 = 0.1
+            while idx < n {
+                let b = str_byte_at(&trimmed, idx)
+                if b < 48 || b > 57 {
+                    break
+                }
+                saw_digit = true
+                val = val + ((b - 48) as f64) * scale
+                scale = scale * 0.1
+                idx += 1
+            }
+        }
+    }
+    if !saw_digit {
+        return Result::Err("missing float digits")
+    }
+    if idx < n {
+        let exp_marker = str_byte_at(&trimmed, idx)
+        if exp_marker == 101 || exp_marker == 69 {
+            idx += 1
+            let mut exp_neg = false
+            if idx < n {
+                let eb = str_byte_at(&trimmed, idx)
+                if eb == 45 {
+                    exp_neg = true
+                    idx += 1
+                } else if eb == 43 {
+                    idx += 1
+                }
+            }
+            let mut saw_exp = false
+            let mut exp: i64 = 0
+            while idx < n {
+                let b = str_byte_at(&trimmed, idx)
+                if b < 48 || b > 57 {
+                    return Result::Err("invalid exponent digit")
+                }
+                saw_exp = true
+                if exp < 400 {
+                    exp = exp * 10 + ((b - 48) as i64)
+                }
+                idx += 1
+            }
+            if !saw_exp {
+                return Result::Err("missing exponent digits")
+            }
+            let mut p: f64 = 1.0
+            let mut base: f64 = 10.0
+            let mut e_rem: i64 = exp
+            while e_rem > 0 {
+                if (e_rem & 1) == 1 {
+                    p = p * base
+                }
+                e_rem = e_rem >> 1
+                if e_rem > 0 {
+                    base = base * base
+                }
+            }
+            if exp_neg {
+                val = val / p
+            } else {
+                val = val * p
+            }
+        }
+    }
+    if idx != n {
+        return Result::Err("unexpected trailing character in float")
+    }
+    if neg {
+        val = 0.0 - val
+    }
+    return Result::Ok(val)
+}
+
+// --- StringBuilder (geometric data-stack growth, bulk memcpy appends, zero heap) ---
+
+pub struct StringBuilder {
+    buf: DynArr<u8>,
+}
+
+pub fun sb_new() {
+    return StringBuilder { buf: dyn_empty<u8>() }
+}
+
+pub fun sb_with_capacity(cap: i64) {
+    let mut b = dyn_empty<u8>()
+    if cap > (0 as i64) {
+        b = dyn_grow<u8>(b, cap)
+    }
+    return StringBuilder { buf: b }
+}
+
+pub fun sb_len(sb: &StringBuilder) {
+    return dyn_len<u8>(&(*sb).buf)
+}
+
+pub fun sb_cap(sb: &StringBuilder) {
+    return dyn_cap<u8>(&(*sb).buf)
+}
+
+pub fun sb_is_empty(sb: &StringBuilder) {
+    return dyn_len<u8>(&(*sb).buf) == (0 as i64)
+}
+
+pub fun sb_reserve(sb: &mut StringBuilder, additional: i64) {
+    if additional > (0 as i64) {
+        let need = dyn_len<u8>(&(*sb).buf) + additional
+        if need > dyn_cap<u8>(&(*sb).buf) {
+            (*sb).buf = dyn_grow<u8>((*sb).buf, need)
+        }
+    }
+}
+
+pub fun sb_clear(sb: &mut StringBuilder) {
+    (*sb).buf = dyn_empty<u8>()
+}
+
+pub fun sb_push_byte(sb: &mut StringBuilder, b: u8) {
+    (*sb).buf = dyn_push<u8>((*sb).buf, b)
+}
+
+pub fun sb_push_str(sb: &mut StringBuilder, s: &str) {
+    let _rc = rt_array_push_bytes(&mut (*sb).buf, s)
+}
+
+pub fun sb_push_bool(sb: &mut StringBuilder, v: bool) {
+    if v {
+        sb_push_str(sb, &"true")
+    } else {
+        sb_push_str(sb, &"false")
+    }
+}
+
+pub fun sb_push_u64(sb: &mut StringBuilder, v: u64) {
+    if v == (0 as u64) {
+        sb_push_byte(sb, 48 as u8)
+        return
+    }
+    let mut digits: [u8; 20] = [0; 20]
+    let mut n: i64 = 0
+    let mut cur = v
+    while cur > (0 as u64) {
+        let rem = (cur % (10 as u64)) as u8
+        digits[n] = (48 as u8) + rem
+        cur = cur / (10 as u64)
+        n += 1
+    }
+    while n > (0 as i64) {
+        n -= 1
+        sb_push_byte(sb, digits[n])
+    }
+}
+
+pub fun sb_push_i64(sb: &mut StringBuilder, v: i64) {
+    if v < (0 as i64) {
+        sb_push_byte(sb, 45 as u8)
+        let mag = (0 as u64) - (v as u64)
+        sb_push_u64(sb, mag)
+    } else {
+        sb_push_u64(sb, v as u64)
+    }
+}
+
+pub fun sb_repeat_str(sb: &mut StringBuilder, s: &str, count: i64) {
+    let mut i: i64 = 0
+    while i < count {
+        sb_push_str(sb, s)
+        i += 1
+    }
+}
+
+// Materializes accumulated UTF-8 bytes as a contiguous `str` on the data stack (validated).
+pub fun sb_build(sb: &StringBuilder) {
+    let n = dyn_len<u8>(&(*sb).buf)
+    let mut out: str = ""
+    if n > (0 as i64) {
+        let _rc = rt_str_from_u8_arr(&(*sb).buf, 0 as i64, n, &mut out)
+    }
+    return out
+}
+
+impl StringBuilder {
+    pub fun push_str(&mut self, s: &str) { sb_push_str(self, s) }
+    pub fun push_byte(&mut self, b: u8) { sb_push_byte(self, b) }
+    pub fun push_i64(&mut self, v: i64) { sb_push_i64(self, v) }
+    pub fun push_u64(&mut self, v: u64) { sb_push_u64(self, v) }
+    pub fun push_bool(&mut self, v: bool) { sb_push_bool(self, v) }
+    pub fun reserve(&mut self, additional: i64) { sb_reserve(self, additional) }
+    pub fun clear(&mut self) { sb_clear(self) }
+    pub fun len(&self) { return sb_len(self) }
+    pub fun cap(&self) { return sb_cap(self) }
+    pub fun is_empty(&self) { return sb_is_empty(self) }
+    pub fun build(&self) { return sb_build(self) }
+}

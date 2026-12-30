@@ -1,0 +1,69 @@
+// core.condvar: OS-backed condition variables paired with `core.mutex`.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// IMPORTANT: Spurious wakeups may occur on both Windows (`CONDITION_VARIABLE`) and POSIX
+// (`pthread_cond_t`). Callers MUST always wait inside a loop that rechecks their predicate
+// while holding the associated `Mutex`. Concurrent waits with mismatched mutexes return
+// `SyncErrorKind::InvalidState`.
+import core.atomic
+import core.mutex
+import core.result
+
+extern "C" {
+    fun rt_sync_condvar_create(out_handle: &mut i64) -> i32
+    fun rt_sync_condvar_wait(cv_handle: i64, mutex_handle: i64) -> i32
+    fun rt_sync_condvar_wait_timeout(cv_handle: i64, mutex_handle: i64, timeout_ms: i64) -> i32
+    fun rt_sync_condvar_notify_one(cv_handle: i64) -> i32
+    fun rt_sync_condvar_notify_all(cv_handle: i64) -> i32
+    fun rt_sync_condvar_close(cv_handle: i64) -> i32
+}
+
+pub struct Condvar {
+    handle: i64,
+}
+
+pub fun condvar_new() {
+    let mut h: i64 = 0;
+    let rc = rt_sync_condvar_create(&mut h);
+    if rc != 0 {
+        let er: Result<Condvar, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<Condvar, SyncError> = Result::Ok(Condvar { handle: h });
+    return ok
+}
+
+pub fun condvar_from_handle(h: i64) { return Condvar { handle: h } }
+
+pub fun condvar_wait(cv: &Condvar, m: &Mutex) {
+    let rc = rt_sync_condvar_wait((*cv).handle, (*m).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+// Waits up to `timeout_ms` milliseconds; returns `Err(SyncErrorKind::Timeout)` on expiry.
+pub fun condvar_wait_timeout(cv: &Condvar, m: &Mutex, timeout_ms: i64) {
+    let rc = rt_sync_condvar_wait_timeout((*cv).handle, (*m).handle, timeout_ms);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun condvar_notify_one(cv: &Condvar) {
+    let rc = rt_sync_condvar_notify_one((*cv).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun condvar_notify_all(cv: &Condvar) {
+    let rc = rt_sync_condvar_notify_all((*cv).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun condvar_close(cv: &mut Condvar) {
+    let h = (*cv).handle;
+    (*cv).handle = 0 as i64
+    let rc = rt_sync_condvar_close(h);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}

@@ -1,0 +1,75 @@
+// core.mutex: OS-backed mutual exclusion with owner tracking and generational handles.
+// Backed by native `SRWLOCK` on Windows and `pthread_mutex_t` on Linux/macOS (zero busy-spin).
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Guard note: Falcon does not currently expose user-defined automatic `Drop` destructors,
+// so RAII lock guards are intentionally deferred rather than risking leaked locks on early exits.
+// Always pair `mutex_lock` / `mutex_try_lock` with `mutex_unlock` on all exit paths.
+// Self-relock returns `SyncErrorKind::AlreadyLocked`; wrong-thread unlock returns `InvalidUnlock`.
+import core.atomic
+import core.result
+
+extern "C" {
+    fun rt_sync_mutex_create(out_handle: &mut i64) -> i32
+    fun rt_sync_mutex_lock(handle: i64) -> i32
+    fun rt_sync_mutex_try_lock(handle: i64) -> i32
+    fun rt_sync_mutex_unlock(handle: i64) -> i32
+    fun rt_sync_mutex_is_locked(handle: i64, out_locked: &mut i32) -> i32
+    fun rt_sync_mutex_close(handle: i64) -> i32
+}
+
+pub struct Mutex {
+    handle: i64,
+}
+
+pub fun mutex_new() {
+    let mut h: i64 = 0;
+    let rc = rt_sync_mutex_create(&mut h);
+    if rc != 0 {
+        let er: Result<Mutex, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<Mutex, SyncError> = Result::Ok(Mutex { handle: h });
+    return ok
+}
+
+pub fun mutex_from_handle(h: i64) {
+    return Mutex { handle: h }
+}
+
+pub fun mutex_lock(m: &Mutex) {
+    let rc = rt_sync_mutex_lock((*m).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun mutex_try_lock(m: &Mutex) {
+    let rc = rt_sync_mutex_try_lock((*m).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun mutex_unlock(m: &Mutex) {
+    let rc = rt_sync_mutex_unlock((*m).handle);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}
+
+pub fun mutex_is_locked(m: &Mutex) {
+    let mut locked: i32 = 0;
+    let rc = rt_sync_mutex_is_locked((*m).handle, &mut locked);
+    if rc != 0 {
+        let er: Result<bool, SyncError> = Result::Err(sync_err_from_rt(rc));
+        return er
+    }
+    let ok: Result<bool, SyncError> = Result::Ok(locked != 0);
+    return ok
+}
+
+pub fun mutex_close(m: &mut Mutex) {
+    let h = (*m).handle;
+    (*m).handle = 0 as i64
+    let rc = rt_sync_mutex_close(h);
+    if rc != 0 { return err_sync_bool(sync_err_from_rt(rc)) }
+    return ok_sync_bool()
+}

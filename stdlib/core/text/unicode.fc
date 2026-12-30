@@ -1,0 +1,417 @@
+// core.unicode: Unicode properties (curated Unicode 15.1-aligned subset), locale-independent
+// case conversion (including 1-to-many mappings), and Unicode scalar-aware string operations.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Scope & limitations:
+// - This repository does not ship UnicodeData.txt, so classification/case tables cover a curated
+//   documented subset: ASCII, Latin-1 Supplement, Latin Extended-A, Greek & Coptic, Cyrillic,
+//   Devanagari, common combining marks, CJK/Kana/Hangul letters, complete Unicode `White_Space`
+//   (25 code points), complete C0/DEL/C1 controls, and a subset of Extended_Pictographic emoji.
+// - Full Unicode normalization (NFC, NFD, NFKC, NFKD) is NOT supported in T50 and strings are
+//   never silently normalized.
+// - `unicode_length` and `unicode_reverse` operate on Unicode scalar values (NOT grapheme clusters).
+// - Case conversion is locale-independent (Turkish dotted/dotless `i` rules are not applied).
+import core.char
+import core.string
+import core.result
+import core.error
+
+pub const UNICODE_MAX_OUTPUT_BYTES: i64 = 4096
+
+pub enum UnicodeCategory {
+    Letter,
+    Number,
+    Mark,
+    Separator,
+    Punctuation,
+    Symbol,
+    Control,
+    Other,
+    Invalid,
+}
+
+// --- Unicode Properties ---
+
+pub fun unicode_is_valid_scalar(value: u32) {
+    return char_is_valid(value)
+}
+
+pub fun unicode_is_control(value: u32) {
+    return char_is_control(Char { value: value })
+}
+
+pub fun unicode_is_whitespace(value: u32) {
+    return char_is_whitespace(Char { value: value })
+}
+
+// Complete Unicode 15.1 `Zs` + `Zl` + `Zp` separators.
+pub fun unicode_is_separator(value: u32) {
+    if value == (32 as u32) || value == (160 as u32) || value == (5760 as u32) { return true }
+    if value >= (8192 as u32) && value <= (8202 as u32) { return true }
+    if value == (8232 as u32) || value == (8233 as u32) { return true }
+    if value == (8239 as u32) || value == (8287 as u32) || value == (12288 as u32) { return true }
+    return false
+}
+
+// Curated combining mark blocks (Diacritical Marks, Extensions, Symbols, Half Marks, Devanagari).
+pub fun unicode_is_mark(value: u32) {
+    if value >= (768 as u32) && value <= (879 as u32) { return true }       // U+0300..036F
+    if value >= (2304 as u32) && value <= (2307 as u32) { return true }     // Devanagari U+0900..0903
+    if value >= (2362 as u32) && value <= (2383 as u32) { return true }     // Devanagari U+093A..094F
+    if value >= (2385 as u32) && value <= (2391 as u32) { return true }     // Devanagari U+0951..0957
+    if value == (2402 as u32) || value == (2403 as u32) { return true }     // Devanagari U+0962..0963
+    if value >= (6832 as u32) && value <= (6911 as u32) { return true }     // U+1AB0..1AFF
+    if value >= (7616 as u32) && value <= (7679 as u32) { return true }     // U+1DC0..1DFF
+    if value >= (8400 as u32) && value <= (8447 as u32) { return true }     // U+20D0..20FF
+    if value >= (65056 as u32) && value <= (65071 as u32) { return true }   // U+FE20..FE2F
+    return false
+}
+
+pub fun unicode_is_combining_mark(value: u32) {
+    return unicode_is_mark(value)
+}
+
+pub fun unicode_is_letter(value: u32) {
+    return char_is_alpha(Char { value: value })
+}
+
+pub fun unicode_is_number(value: u32) {
+    return char_is_numeric(Char { value: value })
+}
+
+// Curated subset of Unicode 15.1 `Extended_Pictographic` emoji ranges.
+pub fun unicode_is_extended_pictographic(value: u32) {
+    if value == (9748 as u32) || value == (9749 as u32) { return true }     // ☔ ☕
+    if value >= (9800 as u32) && value <= (9811 as u32) { return true }     // Zodiac
+    if value == (9889 as u32) || value == (10084 as u32) { return true }    // ⚡ ❤
+    if value == (11088 as u32) || value == (11093 as u32) { return true }   // ⭐ ⭕
+    if value >= (127744 as u32) && value <= (128591 as u32) { return true } // U+1F300..1F64F
+    if value >= (128640 as u32) && value <= (128767 as u32) { return true } // U+1F680..1F6FF
+    if value >= (129280 as u32) && value <= (129535 as u32) { return true } // U+1F900..1F9FF
+    if value >= (129648 as u32) && value <= (129791 as u32) { return true } // U+1FA70..1FAFF
+    return false
+}
+
+fun unicode_is_symbol(value: u32) {
+    if value == (36 as u32) || value == (43 as u32) || value == (60 as u32)
+        || value == (61 as u32) || value == (62 as u32) || value == (94 as u32)
+        || value == (96 as u32) || value == (124 as u32) || value == (126 as u32)
+    {
+        return true
+    }
+    if value == (215 as u32) || value == (247 as u32) || value == (8364 as u32) { return true } // × ÷ €
+    return unicode_is_extended_pictographic(value)
+}
+
+pub fun unicode_category(value: u32) {
+    if !unicode_is_valid_scalar(value) { return UnicodeCategory::Invalid }
+    if unicode_is_control(value) { return UnicodeCategory::Control }
+    if unicode_is_separator(value) { return UnicodeCategory::Separator }
+    if unicode_is_mark(value) { return UnicodeCategory::Mark }
+    if unicode_is_letter(value) { return UnicodeCategory::Letter }
+    if unicode_is_number(value) { return UnicodeCategory::Number }
+    if char_is_punctuation(Char { value: value }) { return UnicodeCategory::Punctuation }
+    if unicode_is_symbol(value) { return UnicodeCategory::Symbol }
+    return UnicodeCategory::Other
+}
+
+// --- Locale-Independent Case Conversion (supports 1-to-many mappings) ---
+
+pub fun unicode_to_lowercase(ch: Char) {
+    let c = ch.value
+    // ASCII A-Z
+    if c >= (65 as u32) && c <= (90 as u32) {
+        return char_to_string(Char { value: c + (32 as u32) })
+    }
+    // Latin-1 Supplement À-Ö, Ø-Þ
+    if c >= (192 as u32) && c <= (214 as u32) {
+        return char_to_string(Char { value: c + (32 as u32) })
+    }
+    if c >= (216 as u32) && c <= (222 as u32) {
+        return char_to_string(Char { value: c + (32 as u32) })
+    }
+    // Capital Sharp S ẞ -> ß
+    if c == (7838 as u32) {
+        return char_to_string(Char { value: 223 as u32 })
+    }
+    // Latin Extended-A
+    if c >= (256 as u32) && c <= (302 as u32) {
+        if (c & (1 as u32)) == (0 as u32) { return char_to_string(Char { value: c + (1 as u32) }) }
+    }
+    if c >= (306 as u32) && c <= (310 as u32) {
+        if (c & (1 as u32)) == (0 as u32) { return char_to_string(Char { value: c + (1 as u32) }) }
+    }
+    if c >= (313 as u32) && c <= (327 as u32) {
+        if (c & (1 as u32)) == (1 as u32) { return char_to_string(Char { value: c + (1 as u32) }) }
+    }
+    if c >= (330 as u32) && c <= (374 as u32) {
+        if (c & (1 as u32)) == (0 as u32) { return char_to_string(Char { value: c + (1 as u32) }) }
+    }
+    if c == (376 as u32) { return char_to_string(Char { value: 255 as u32 }) } // Ÿ -> ÿ
+    if c >= (377 as u32) && c <= (381 as u32) {
+        if (c & (1 as u32)) == (1 as u32) { return char_to_string(Char { value: c + (1 as u32) }) }
+    }
+    // Greek & Coptic
+    if c == (902 as u32) { return char_to_string(Char { value: 940 as u32 }) } // Ά -> ά
+    if c >= (904 as u32) && c <= (906 as u32) { return char_to_string(Char { value: c + (37 as u32) }) }
+    if c == (908 as u32) { return char_to_string(Char { value: 972 as u32 }) } // Ό -> ό
+    if c == (910 as u32) || c == (911 as u32) { return char_to_string(Char { value: c + (63 as u32) }) }
+    if c >= (913 as u32) && c <= (929 as u32) { return char_to_string(Char { value: c + (32 as u32) }) }
+    if c >= (931 as u32) && c <= (939 as u32) { return char_to_string(Char { value: c + (32 as u32) }) }
+    // Cyrillic А-Я, Ѐ-Џ
+    if c >= (1040 as u32) && c <= (1071 as u32) { return char_to_string(Char { value: c + (32 as u32) }) }
+    if c >= (1024 as u32) && c <= (1039 as u32) { return char_to_string(Char { value: c + (80 as u32) }) }
+    return char_to_string(ch)
+}
+
+pub fun unicode_to_uppercase(ch: Char) {
+    let c = ch.value
+    // ASCII a-z
+    if c >= (97 as u32) && c <= (122 as u32) {
+        return char_to_string(Char { value: c - (32 as u32) })
+    }
+    // One-to-many mapping: ß -> "SS"
+    if c == (223 as u32) {
+        return "SS"
+    }
+    // Latin-1 Supplement à-ö, ø-þ, ÿ -> Ÿ
+    if c >= (224 as u32) && c <= (246 as u32) {
+        return char_to_string(Char { value: c - (32 as u32) })
+    }
+    if c >= (248 as u32) && c <= (254 as u32) {
+        return char_to_string(Char { value: c - (32 as u32) })
+    }
+    if c == (255 as u32) { return char_to_string(Char { value: 376 as u32 }) }
+    // Latin Extended-A
+    if c >= (257 as u32) && c <= (303 as u32) {
+        if (c & (1 as u32)) == (1 as u32) { return char_to_string(Char { value: c - (1 as u32) }) }
+    }
+    if c >= (307 as u32) && c <= (311 as u32) {
+        if (c & (1 as u32)) == (1 as u32) { return char_to_string(Char { value: c - (1 as u32) }) }
+    }
+    if c >= (314 as u32) && c <= (328 as u32) {
+        if (c & (1 as u32)) == (0 as u32) { return char_to_string(Char { value: c - (1 as u32) }) }
+    }
+    if c >= (331 as u32) && c <= (375 as u32) {
+        if (c & (1 as u32)) == (1 as u32) { return char_to_string(Char { value: c - (1 as u32) }) }
+    }
+    if c >= (378 as u32) && c <= (382 as u32) {
+        if (c & (1 as u32)) == (0 as u32) { return char_to_string(Char { value: c - (1 as u32) }) }
+    }
+    // Greek & Coptic (final sigma ς -> Σ)
+    if c == (940 as u32) { return char_to_string(Char { value: 902 as u32 }) }
+    if c >= (941 as u32) && c <= (943 as u32) { return char_to_string(Char { value: c - (37 as u32) }) }
+    if c == (972 as u32) { return char_to_string(Char { value: 908 as u32 }) }
+    if c == (973 as u32) || c == (974 as u32) { return char_to_string(Char { value: c - (63 as u32) }) }
+    if c == (962 as u32) { return char_to_string(Char { value: 931 as u32 }) } // ς -> Σ
+    if c >= (945 as u32) && c <= (961 as u32) { return char_to_string(Char { value: c - (32 as u32) }) }
+    if c >= (963 as u32) && c <= (971 as u32) { return char_to_string(Char { value: c - (32 as u32) }) }
+    // Cyrillic а-я, ѐ-џ
+    if c >= (1072 as u32) && c <= (1103 as u32) { return char_to_string(Char { value: c - (32 as u32) }) }
+    if c >= (1104 as u32) && c <= (1119 as u32) { return char_to_string(Char { value: c - (80 as u32) }) }
+    return char_to_string(ch)
+}
+
+// Unicode full case folding (supports 1-to-many `ß`/`ẞ` -> `"ss"` and Greek final sigma `ς` -> `"σ"`).
+pub fun unicode_case_fold(ch: Char) {
+    let c = ch.value
+    if c == (223 as u32) || c == (7838 as u32) {
+        return "ss"
+    }
+    if c == (962 as u32) {
+        return char_to_string(Char { value: 963 as u32 }) // ς -> σ
+    }
+    return unicode_to_lowercase(ch)
+}
+
+fun unicode_append_checked(acc: str, piece: &str) {
+    let al = str_len(&acc)
+    let pl = str_len(piece)
+    if al + pl > UNICODE_MAX_OUTPUT_BYTES {
+        return Result::Err(utf8_err_capacity())
+    }
+    return Result::Ok(str_concat(&acc, piece))
+}
+
+pub fun unicode_string_to_lowercase(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut out: str = ""
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                let mapped = unicode_to_lowercase(dec.ch)
+                match unicode_append_checked(out, &mapped) {
+                    Result::Err(e) => { return Result::Err(e) },
+                    Result::Ok(next) => { out = next },
+                }
+                i = i + dec.byte_len
+            },
+        }
+    }
+    return Result::Ok(out)
+}
+
+pub fun unicode_string_to_uppercase(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut out: str = ""
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                let mapped = unicode_to_uppercase(dec.ch)
+                match unicode_append_checked(out, &mapped) {
+                    Result::Err(e) => { return Result::Err(e) },
+                    Result::Ok(next) => { out = next },
+                }
+                i = i + dec.byte_len
+            },
+        }
+    }
+    return Result::Ok(out)
+}
+
+pub fun unicode_string_case_fold(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut out: str = ""
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                let mapped = unicode_case_fold(dec.ch)
+                match unicode_append_checked(out, &mapped) {
+                    Result::Err(e) => { return Result::Err(e) },
+                    Result::Ok(next) => { out = next },
+                }
+                i = i + dec.byte_len
+            },
+        }
+    }
+    return Result::Ok(out)
+}
+
+// --- Unicode Scalar-Aware String Operations ---
+
+// Returns Unicode scalar count (NOT visual grapheme cluster count).
+pub fun unicode_length(s: &str) {
+    return char_count(s)
+}
+
+pub fun unicode_char_at(s: &str, index: i64) {
+    return char_at(s, index)
+}
+
+// Slices `s` by Unicode scalar indices `[start, end)` without splitting UTF-8 sequences.
+pub fun unicode_slice(s: &str, start: i64, end: i64) {
+    if start < (0 as i64) || end < start {
+        return Result::Err(utf8_err_invalid_slice())
+    }
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut ci: i64 = 0
+    let mut start_byte: i64 = -1
+    let mut end_byte: i64 = -1
+    if start == (0 as i64) { start_byte = 0 }
+    if end == (0 as i64) { end_byte = 0 }
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                i = i + dec.byte_len
+                ci = ci + (1 as i64)
+                if ci == start { start_byte = i }
+                if ci == end { end_byte = i }
+            },
+        }
+    }
+    if start_byte < (0 as i64) || end_byte < (0 as i64) {
+        return Result::Err(utf8_err_invalid_slice())
+    }
+    return Result::Ok(str_slice(s, start_byte, end_byte))
+}
+
+// Reverses `s` by Unicode scalar values (NOT grapheme clusters), preserving UTF-8 validity.
+pub fun unicode_reverse(s: &str) {
+    let n = str_len(s)
+    if n > UNICODE_MAX_OUTPUT_BYTES {
+        return Result::Err(utf8_err_capacity())
+    }
+    let mut i: i64 = 0
+    let mut out: str = ""
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                let piece = str_slice(s, i, i + dec.byte_len)
+                out = str_concat(&piece, &out)
+                i = i + dec.byte_len
+            },
+        }
+    }
+    return Result::Ok(out)
+}
+
+// Trims leading and trailing Unicode `White_Space` scalars without splitting UTF-8 sequences.
+pub fun unicode_trim(s: &str) {
+    let n = str_len(s)
+    let mut i: i64 = 0
+    let mut first_non_ws: i64 = -1
+    let mut last_non_ws_end: i64 = 0
+    while i < n {
+        match char_decode_utf8(s, i) {
+            Result::Err(e) => { return Result::Err(e) },
+            Result::Ok(dec) => {
+                let next_i = i + dec.byte_len
+                if !char_is_whitespace(dec.ch) {
+                    if first_non_ws < (0 as i64) {
+                        first_non_ws = i
+                    }
+                    last_non_ws_end = next_i
+                }
+                i = next_i
+            },
+        }
+    }
+    if first_non_ws < (0 as i64) {
+        return Result::Ok("")
+    }
+    return Result::Ok(str_slice(s, first_non_ws, last_non_ws_end))
+}
+
+// Searches for `needle` in `s` and returns its Unicode scalar index (or `-1` if absent).
+pub fun unicode_find(s: &str, needle: &str) {
+    match char_count(s) {
+        Result::Err(e) => { return Result::Err(e) },
+        Result::Ok(_) => {},
+    }
+    match char_count(needle) {
+        Result::Err(e) => { return Result::Err(e) },
+        Result::Ok(_) => {},
+    }
+    if str_len(needle) == (0 as i64) {
+        return Result::Ok(0 as i64)
+    }
+    let byte_pos = str_find(s, needle)
+    if byte_pos < (0 as i64) {
+        return Result::Ok(-1 as i64)
+    }
+    let prefix = str_slice(s, 0 as i64, byte_pos)
+    return char_count(&prefix)
+}
+
+pub fun unicode_equal_case_insensitive(a: &str, b: &str) {
+    let mut fa: str = ""
+    match unicode_string_case_fold(a) {
+        Result::Ok(v) => { fa = v },
+        Result::Err(e) => { return Result::Err(e) },
+    }
+    let mut fb: str = ""
+    match unicode_string_case_fold(b) {
+        Result::Ok(v) => { fb = v },
+        Result::Err(e) => { return Result::Err(e) },
+    }
+    return Result::Ok(str_eq(&fa, &fb))
+}

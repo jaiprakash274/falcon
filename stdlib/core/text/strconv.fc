@@ -1,0 +1,650 @@
+// core.strconv: numeric parsing and deterministic number-to-string conversion.
+// Zero GC, zero general-purpose heap allocator, zero reference counting.
+//
+// Parsing semantics:
+// - Leading and trailing ASCII whitespace is trimmed (consistent with `core.string::str_parse_i64`).
+// - Empty or whitespace-only input returns `ParseErrorKind::EmptyInput`.
+// - Signed integers accept optional `+` or `-` and accumulate negatively to handle MIN values
+//   without intermediate overflow.
+// - Unsigned integers reject `-` with `ParseErrorKind::InvalidSign`.
+// - Floating-point parsing supports decimal, optional sign, fraction, scientific `e`/`E` exponent,
+//   and IEEE-754 special literals (`NaN`/`nan`, `Inf`/`inf`/`Infinity`/`infinity`).
+//   Overflow past finite `f64`/`f32` range returns `ParseErrorKind::Overflow`; exponent underflow
+//   toward zero produces `0.0` (or `-0.0`).
+import core.string
+import core.numeric
+import core.result
+import core.error
+import core.math
+
+pub enum ParseErrorKind {
+    EmptyInput,
+    InvalidDigit,
+    InvalidFormat,
+    Overflow,
+    Underflow,
+    InvalidSign,
+}
+
+pub struct ParseError {
+    kind: ParseErrorKind,
+    code: i32,
+    message: str,
+}
+
+pub fun parse_err_empty() {
+    return ParseError { kind: ParseErrorKind::EmptyInput, code: err_empty(), message: "empty input" }
+}
+
+pub fun parse_err_invalid_digit() {
+    return ParseError { kind: ParseErrorKind::InvalidDigit, code: err_invalid(), message: "invalid digit" }
+}
+
+pub fun parse_err_invalid_format() {
+    return ParseError { kind: ParseErrorKind::InvalidFormat, code: err_invalid(), message: "invalid number format" }
+}
+
+pub fun parse_err_overflow() {
+    return ParseError { kind: ParseErrorKind::Overflow, code: err_overflow(), message: "numeric overflow" }
+}
+
+pub fun parse_err_underflow() {
+    return ParseError { kind: ParseErrorKind::Underflow, code: err_overflow(), message: "numeric underflow" }
+}
+
+pub fun parse_err_invalid_sign() {
+    return ParseError { kind: ParseErrorKind::InvalidSign, code: err_invalid(), message: "invalid sign" }
+}
+
+pub fun parse_err_code(e: &ParseError) {
+    return (*e).code
+}
+
+// --- Integer Parsing ---
+
+pub fun parse_i64(s: str) {
+    let trimmed = str_trim(&s)
+    let n = str_len(&trimmed)
+    if n == (0 as i64) {
+        return Result::Err(parse_err_empty())
+    }
+    let mut idx: i64 = 0
+    let mut neg = false
+    let first = str_byte_at(&trimmed, 0 as i64)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Result::Err(parse_err_invalid_sign())
+    }
+    let min_val: i64 = (-9223372036854775807) - 1
+    let min_div10: i64 = min_val / (10 as i64)
+    let mut acc: i64 = 0
+    while idx < n {
+        let b = str_byte_at(&trimmed, idx)
+        if b < 48 || b > 57 {
+            return Result::Err(parse_err_invalid_digit())
+        }
+        let d: i64 = (b - 48) as i64
+        if acc < min_div10 {
+            if neg {
+                return Result::Err(parse_err_underflow())
+            }
+            return Result::Err(parse_err_overflow())
+        }
+        let next10: i64 = acc * (10 as i64)
+        if next10 < min_val + d {
+            if neg {
+                return Result::Err(parse_err_underflow())
+            }
+            return Result::Err(parse_err_overflow())
+        }
+        acc = next10 - d
+        idx = idx + (1 as i64)
+    }
+    if neg {
+        return Result::Ok(acc)
+    }
+    if acc == min_val {
+        return Result::Err(parse_err_overflow())
+    }
+    return Result::Ok((0 as i64) - acc)
+}
+
+pub fun parse_i32(s: str) {
+    return match parse_i64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let lo: i64 = -2147483648
+            let hi: i64 = 2147483647
+            if v < lo {
+                Result::Err(parse_err_underflow())
+            } else if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as i32)
+            }
+        },
+    }
+}
+
+pub fun parse_i16(s: str) {
+    return match parse_i64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let lo: i64 = -32768
+            let hi: i64 = 32767
+            if v < lo {
+                Result::Err(parse_err_underflow())
+            } else if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as i16)
+            }
+        },
+    }
+}
+
+pub fun parse_i8(s: str) {
+    return match parse_i64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let lo: i64 = -128
+            let hi: i64 = 127
+            if v < lo {
+                Result::Err(parse_err_underflow())
+            } else if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as i8)
+            }
+        },
+    }
+}
+
+pub fun parse_u64(s: str) {
+    let trimmed = str_trim(&s)
+    let n = str_len(&trimmed)
+    if n == (0 as i64) {
+        return Result::Err(parse_err_empty())
+    }
+    let mut idx: i64 = 0
+    let first = str_byte_at(&trimmed, 0 as i64)
+    if first == 45 {
+        return Result::Err(parse_err_invalid_sign())
+    }
+    if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Result::Err(parse_err_invalid_sign())
+    }
+    let max_div10: u64 = 1844674407370955161
+    let max_mod10: u64 = 5
+    let mut acc: u64 = 0
+    let ten: u64 = 10
+    while idx < n {
+        let b = str_byte_at(&trimmed, idx)
+        if b < 48 || b > 57 {
+            return Result::Err(parse_err_invalid_digit())
+        }
+        let d: u64 = (b - 48) as u64
+        if acc > max_div10 {
+            return Result::Err(parse_err_overflow())
+        }
+        if acc == max_div10 {
+            if d > max_mod10 {
+                return Result::Err(parse_err_overflow())
+            }
+        }
+        acc = acc * ten + d
+        idx = idx + (1 as i64)
+    }
+    return Result::Ok(acc)
+}
+
+pub fun parse_u32(s: str) {
+    return match parse_u64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let hi: u64 = 4294967295
+            if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as u32)
+            }
+        },
+    }
+}
+
+pub fun parse_u16(s: str) {
+    return match parse_u64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let hi: u64 = 65535
+            if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as u16)
+            }
+        },
+    }
+}
+
+pub fun parse_u8(s: str) {
+    return match parse_u64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            let hi: u64 = 255
+            if v > hi {
+                Result::Err(parse_err_overflow())
+            } else {
+                Result::Ok(v as u8)
+            }
+        },
+    }
+}
+
+// --- Floating-Point Parsing ---
+
+pub fun parse_f64(s: str) {
+    let trimmed = str_trim(&s)
+    let n = str_len(&trimmed)
+    if n == (0 as i64) {
+        return Result::Err(parse_err_empty())
+    }
+    let s_nan_u: str = "NaN"
+    let s_nan_l: str = "nan"
+    let s_inf_u: str = "Inf"
+    let s_inf_l: str = "inf"
+    let s_pinf_u: str = "+Inf"
+    let s_pinf_l: str = "+inf"
+    let s_ninf_u: str = "-Inf"
+    let s_ninf_l: str = "-inf"
+    let s_inft_u: str = "Infinity"
+    let s_inft_l: str = "infinity"
+    let s_pinft_u: str = "+Infinity"
+    let s_pinft_l: str = "+infinity"
+    let s_ninft_u: str = "-Infinity"
+    let s_ninft_l: str = "-infinity"
+    if str_eq(&trimmed, &s_nan_u) || str_eq(&trimmed, &s_nan_l) {
+        return Result::Ok(0.0 / 0.0)
+    }
+    if str_eq(&trimmed, &s_inf_u) || str_eq(&trimmed, &s_inf_l)
+        || str_eq(&trimmed, &s_pinf_u) || str_eq(&trimmed, &s_pinf_l)
+        || str_eq(&trimmed, &s_inft_u) || str_eq(&trimmed, &s_inft_l)
+        || str_eq(&trimmed, &s_pinft_u) || str_eq(&trimmed, &s_pinft_l)
+    {
+        return Result::Ok(1.0 / 0.0)
+    }
+    if str_eq(&trimmed, &s_ninf_u) || str_eq(&trimmed, &s_ninf_l)
+        || str_eq(&trimmed, &s_ninft_u) || str_eq(&trimmed, &s_ninft_l)
+    {
+        return Result::Ok(-1.0 / 0.0)
+    }
+
+    let mut idx: i64 = 0
+    let mut neg = false
+    let first = str_byte_at(&trimmed, 0 as i64)
+    if first == 45 {
+        neg = true
+        idx = 1
+    } else if first == 43 {
+        idx = 1
+    }
+    if idx >= n {
+        return Result::Err(parse_err_invalid_sign())
+    }
+    let mut saw_digit = false
+    let mut val: f64 = 0.0
+    while idx < n {
+        let b = str_byte_at(&trimmed, idx)
+        if b < 48 || b > 57 {
+            break
+        }
+        saw_digit = true
+        val = val * 10.0 + ((b - 48) as f64)
+        idx = idx + (1 as i64)
+    }
+    if idx < n {
+        if str_byte_at(&trimmed, idx) == 46 {
+            idx = idx + (1 as i64)
+            let mut scale: f64 = 0.1
+            while idx < n {
+                let b = str_byte_at(&trimmed, idx)
+                if b < 48 || b > 57 {
+                    break
+                }
+                saw_digit = true
+                val = val + ((b - 48) as f64) * scale
+                scale = scale * 0.1
+                idx = idx + (1 as i64)
+            }
+        }
+    }
+    if !saw_digit {
+        return Result::Err(parse_err_invalid_format())
+    }
+    if idx < n {
+        let eb0 = str_byte_at(&trimmed, idx)
+        if eb0 == 101 || eb0 == 69 {
+            idx = idx + (1 as i64)
+            let mut exp_neg = false
+            if idx < n {
+                let eb = str_byte_at(&trimmed, idx)
+                if eb == 45 {
+                    exp_neg = true
+                    idx = idx + (1 as i64)
+                } else if eb == 43 {
+                    idx = idx + (1 as i64)
+                }
+            }
+            let mut saw_exp = false
+            let mut exp: i64 = 0
+            while idx < n {
+                let b = str_byte_at(&trimmed, idx)
+                if b < 48 || b > 57 {
+                    return Result::Err(parse_err_invalid_digit())
+                }
+                saw_exp = true
+                if exp < (400 as i64) {
+                    exp = exp * (10 as i64) + ((b - 48) as i64)
+                }
+                idx = idx + (1 as i64)
+            }
+            if !saw_exp {
+                return Result::Err(parse_err_invalid_format())
+            }
+            let mut p: f64 = 1.0
+            let mut base: f64 = 10.0
+            let mut e_rem: i64 = exp
+            while e_rem > (0 as i64) {
+                if (e_rem & (1 as i64)) == (1 as i64) {
+                    p = p * base
+                }
+                e_rem = e_rem >> (1 as i64)
+                if e_rem > (0 as i64) {
+                    base = base * base
+                }
+            }
+            if exp_neg {
+                if math_is_inf(p) {
+                    val = 0.0
+                } else {
+                    val = val / p
+                }
+            } else {
+                if val != 0.0 {
+                    if math_is_inf(p) {
+                        return Result::Err(parse_err_overflow())
+                    }
+                }
+                val = val * p
+            }
+        }
+    }
+    if idx != n {
+        return Result::Err(parse_err_invalid_digit())
+    }
+    if math_is_inf(val) {
+        return Result::Err(parse_err_overflow())
+    }
+    if neg {
+        val = 0.0 - val
+    }
+    return Result::Ok(val)
+}
+
+pub fun parse_f32(s: str) {
+    return match parse_f64(s) {
+        Result::Err(e) => Result::Err(e),
+        Result::Ok(v) => {
+            if math_is_nan(v) {
+                Result::Ok(v as f32)
+            } else if math_is_inf(v) {
+                Result::Err(parse_err_overflow())
+            } else {
+                let f: f32 = v as f32
+                if math_is_inf(f as f64) {
+                    Result::Err(parse_err_overflow())
+                } else {
+                    Result::Ok(f)
+                }
+            }
+        },
+    }
+}
+
+// --- Number-to-String Conversion ---
+
+// Formats an unsigned 64-bit integer in radix 2, 8, 10, or 16 (`upper` selects A-F for base 16).
+pub fun u64_to_string_radix(value: u64, radix: u64, upper: bool) {
+    let mut r: u64 = radix
+    if r != (2 as u64) && r != (8 as u64) && r != (10 as u64) && r != (16 as u64) {
+        r = 10
+    }
+    let zero_v: u64 = 0
+    if value == zero_v {
+        return "0"
+    }
+    let mut cur: u64 = value
+    let mut out: str = ""
+    let ten: u64 = 10
+    while cur > zero_v {
+        let rem: u64 = cur % r
+        let mut ch_code: i32 = 48 + (rem as i32)
+        if rem >= ten {
+            if upper {
+                ch_code = 65 + ((rem - ten) as i32)
+            } else {
+                ch_code = 97 + ((rem - ten) as i32)
+            }
+        }
+        let ch = str_from_byte(ch_code)
+        out = str_concat(&ch, &out)
+        cur = cur / r
+    }
+    return out
+}
+
+pub fun u64_to_string(value: u64) {
+    return u64_to_string_radix(value, 10 as u64, false)
+}
+
+pub fun u32_to_string(value: u32) {
+    return u64_to_string(value as u64)
+}
+
+pub fun u16_to_string(value: u16) {
+    return u64_to_string(value as u64)
+}
+
+pub fun u8_to_string(value: u8) {
+    return u64_to_string(value as u64)
+}
+
+pub fun i64_to_string_radix(value: i64, radix: u64, upper: bool) {
+    if radix == (10 as u64) {
+        if value < (0 as i64) {
+            let neg_plus1: i64 = (0 as i64) - (value + (1 as i64))
+            let mag: u64 = (neg_plus1 as u64) + (1 as u64)
+            let digits = u64_to_string_radix(mag, radix, upper)
+            let minus: str = "-"
+            return str_concat(&minus, &digits)
+        }
+        return u64_to_string_radix(value as u64, radix, upper)
+    }
+    return u64_to_string_radix(value as u64, radix, upper)
+}
+
+pub fun i64_to_string(value: i64) {
+    return i64_to_string_radix(value, 10 as u64, false)
+}
+
+pub fun i32_to_string(value: i32) {
+    return i64_to_string(value as i64)
+}
+
+pub fun i16_to_string(value: i16) {
+    return i64_to_string(value as i64)
+}
+
+pub fun i8_to_string(value: i8) {
+    return i64_to_string(value as i64)
+}
+
+pub fun bool_to_string(value: bool) {
+    if value {
+        return "true"
+    }
+    return "false"
+}
+
+// Formats `f64` with optional fixed precision (`prec < 0` trims trailing fractional zeros)
+// and optional scientific notation (`sci`). Handles `NaN`, `Inf`, and `-Inf`.
+pub fun f64_to_string_prec(value: f64, prec: i32, sci: bool) {
+    if math_is_nan(value) {
+        return "NaN"
+    }
+    let mut neg = false
+    let mut val: f64 = value
+    if val < 0.0 {
+        neg = true
+        val = 0.0 - val
+    }
+    if math_is_inf(val) {
+        if neg {
+            return "-Inf"
+        }
+        return "Inf"
+    }
+    let mut out: str = ""
+    if neg {
+        out = "-"
+    }
+    let mut use_sci = sci
+    if !use_sci {
+        if prec < 0 {
+            if val >= 1000000000000000.0 {
+                use_sci = true
+            } else if val > 0.0 {
+                if val < 0.0001 {
+                    use_sci = true
+                }
+            }
+        }
+    }
+    let mut exp10: i64 = 0
+    if use_sci {
+        if val > 0.0 {
+            while val >= 10000000000000000.0 {
+                val = val / 10000000000000000.0
+                exp10 = exp10 + (16 as i64)
+            }
+            while val >= 10.0 {
+                val = val / 10.0
+                exp10 = exp10 + (1 as i64)
+            }
+            while val < 0.0000000000000001 {
+                val = val * 10000000000000000.0
+                exp10 = exp10 - (16 as i64)
+            }
+            while val < 1.0 {
+                val = val * 10.0
+                exp10 = exp10 - (1 as i64)
+            }
+        }
+    }
+    if !use_sci {
+        if val > 9000000000000000000.0 {
+            use_sci = true
+            while val >= 10000000000000000.0 {
+                val = val / 10000000000000000.0
+                exp10 = exp10 + (16 as i64)
+            }
+            while val >= 10.0 {
+                val = val / 10.0
+                exp10 = exp10 + (1 as i64)
+            }
+        }
+    }
+    let mut digits: i32 = 6
+    if prec >= 0 {
+        digits = prec
+        if digits > 15 {
+            digits = 15
+        }
+    }
+    let mut scale_u: u64 = 1
+    let mut k: i32 = 0
+    while k < digits {
+        scale_u = scale_u * (10 as u64)
+        k = k + 1
+    }
+    let mut ipart: u64 = val as u64
+    let frac: f64 = val - (ipart as f64)
+    let mut fpart: u64 = 0
+    if digits == 0 {
+        if frac >= 0.5 {
+            ipart = ipart + (1 as u64)
+        }
+    } else {
+        fpart = (frac * (scale_u as f64) + 0.5) as u64
+        if fpart >= scale_u {
+            ipart = ipart + (1 as u64)
+            fpart = fpart - scale_u
+        }
+    }
+    if use_sci {
+        if ipart >= (10 as u64) {
+            ipart = 1
+            exp10 = exp10 + (1 as i64)
+        }
+    }
+    let ip_s = u64_to_string(ipart)
+    out = str_concat(&out, &ip_s)
+    if digits > 0 {
+        let mut frac_s: str = ""
+        let mut rem_f: u64 = fpart
+        let mut d_idx: i32 = 0
+        while d_idx < digits {
+            let dig: i32 = 48 + ((rem_f % (10 as u64)) as i32)
+            let ch = str_from_byte(dig)
+            frac_s = str_concat(&ch, &frac_s)
+            rem_f = rem_f / (10 as u64)
+            d_idx = d_idx + 1
+        }
+        let mut flen: i64 = str_len(&frac_s)
+        if prec < 0 {
+            while flen > (1 as i64) {
+                if str_byte_at(&frac_s, flen - (1 as i64)) == 48 {
+                    flen = flen - (1 as i64)
+                } else {
+                    break
+                }
+            }
+            frac_s = str_slice(&frac_s, 0 as i64, flen)
+        }
+        let dot: str = "."
+        out = str_concat(&out, &dot)
+        out = str_concat(&out, &frac_s)
+    }
+    if use_sci {
+        let e_mark: str = "e"
+        out = str_concat(&out, &e_mark)
+        let exp_s = i64_to_string(exp10)
+        out = str_concat(&out, &exp_s)
+    }
+    return out
+}
+
+pub fun f64_to_string(value: f64) {
+    return f64_to_string_prec(value, -1, false)
+}
+
+pub fun f32_to_string(value: f32) {
+    return f64_to_string_prec(value as f64, -1, false)
+}
